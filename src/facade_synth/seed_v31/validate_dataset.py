@@ -17,13 +17,14 @@ from facade_synth.seed_v31.schema import (
     validate_dataset_path,
     validate_metadata,
 )
+from facade_synth.seed_v31.projection import draw_line_heatmap
 
 
 class DatasetValidationError(RuntimeError):
     pass
 
 
-MANIFEST_ENTRY_KEYS = {"sample_id", "metadata_path"}
+MANIFEST_ENTRY_KEYS = {"sample_id", "metadata_path", "target_building_id"}
 
 
 def validate_dataset(root: Path | str) -> dict[str, Any]:
@@ -74,7 +75,21 @@ def _validate_manifest_line(root: Path, line: str) -> None:
             f"sample_id {entry['sample_id']!r} does not match metadata sample_id {metadata_sample_id!r}"
         )
 
+    metadata_target_id = metadata.get("building", {}).get("target_building_id")
+    manifest_target_id = entry.get("target_building_id")
+    urban_block = metadata.get("scene_truth", {}).get("urban_block")
+    if urban_block is not None and manifest_target_id is None:
+        raise DatasetValidationError("urban block sample manifest lacks target_building_id")
+    if manifest_target_id is not None and manifest_target_id != metadata_target_id:
+        raise DatasetValidationError(
+            "manifest target_building_id does not match metadata building.target_building_id"
+        )
+
     _validate_sample_files(root, metadata)
+    quality = metadata.get("quality")
+    if isinstance(quality, dict) and quality.get("sample_kind") == "trainable":
+        if quality.get("visibility_status") != "passed" or quality.get("failed_checks"):
+            raise DatasetValidationError("trainable metadata contains visibility gate failures")
 
 
 def parse_manifest_entry(line: str) -> dict[str, str]:
@@ -105,7 +120,13 @@ def parse_manifest_entry(line: str) -> dict[str, str]:
     except ValidationError as exc:
         raise DatasetValidationError(str(exc)) from exc
 
-    return {"sample_id": sample_id, "metadata_path": metadata_relpath}
+    result = {"sample_id": sample_id, "metadata_path": metadata_relpath}
+    target_building_id = entry.get("target_building_id")
+    if target_building_id is not None:
+        if not isinstance(target_building_id, str) or not target_building_id.strip():
+            raise DatasetValidationError("target_building_id must be a non-empty string")
+        result["target_building_id"] = target_building_id
+    return result
 
 
 def _validate_sample_files(root: Path, metadata: dict[str, Any]) -> None:
@@ -120,6 +141,7 @@ def _validate_sample_files(root: Path, metadata: dict[str, Any]) -> None:
 
     labels = metadata["labels"]
     image_label_keys = (*LABEL_PATH_KEYS, *(key for key in OPTIONAL_LABEL_PATH_KEYS if key in labels))
+    floorline_heatmap: np.ndarray | None = None
     for key in image_label_keys:
         if key in ("depth_path", "normal_path"):
             continue
@@ -128,9 +150,13 @@ def _validate_sample_files(root: Path, metadata: dict[str, Any]) -> None:
             raise DatasetValidationError(f"{key} {labels[key]}: shape {array.shape} must be 2D")
         if key == "window_instance_mask_path":
             _validate_window_instance_ids(array, metadata)
+        if key == "floorline_heatmap_path":
+            floorline_heatmap = array
 
     _validate_depth(root, labels["depth_path"], width, height)
     _validate_normal(root, labels["normal_path"], width, height)
+    if floorline_heatmap is not None:
+        _validate_floorline_heatmap_truth(floorline_heatmap, metadata, width=width, height=height)
 
 
 def _validate_image(root: Path, relpath: str, width: int, height: int, label: str) -> np.ndarray:
@@ -192,6 +218,28 @@ def _validate_window_instance_ids(mask: np.ndarray, metadata: dict[str, Any]) ->
             "window_instance_mask_path IDs do not match declared windows.instances: "
             f"actual={sorted(actual_ids)} declared={sorted(declared_ids)}"
         )
+
+
+def _validate_floorline_heatmap_truth(
+    heatmap: np.ndarray,
+    metadata: dict[str, Any],
+    *,
+    width: int,
+    height: int,
+) -> None:
+    boundaries = metadata["geometry"].get("floorline_boundaries")
+    if boundaries is None:
+        return
+    visible_polylines = [
+        [(int(point[0]), int(point[1])) for point in polyline]
+        for boundary in boundaries
+        for polyline in boundary["visible_polylines_px"]
+    ]
+    if not visible_polylines:
+        raise DatasetValidationError("floorline boundaries contain no visible polyline evidence")
+    expected = draw_line_heatmap(width, height, visible_polylines, sigma=2.0)
+    if heatmap.shape != expected.shape or not np.array_equal(heatmap, expected):
+        raise DatasetValidationError("floorline_heatmap_path must be generated from visible floorline polylines")
 
 
 def _reject_json_constant(value: str) -> None:

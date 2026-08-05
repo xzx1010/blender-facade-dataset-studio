@@ -201,6 +201,9 @@ def write_manifest(output_dir: Path | str, samples: list[GeneratedSample]) -> No
     for sample in samples:
         sample_id = sample.metadata["sample_id"]
         entry = {"sample_id": sample_id, "metadata_path": f"metadata/{sample_id}_metadata.json"}
+        target_building_id = sample.metadata.get("building", {}).get("target_building_id")
+        if target_building_id is not None:
+            entry["target_building_id"] = target_building_id
         lines.append(json.dumps(entry, sort_keys=True, allow_nan=False, separators=(",", ":")))
     manifest_path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
 

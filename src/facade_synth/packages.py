@@ -24,7 +24,14 @@ from .contracts import (
     TaskKind,
 )
 from .runtime import BlenderProcRuntime, RuntimeGateError, validate_render_summary
+from .seed_v31.schema import load_metadata, write_metadata
 from .seed_v31.validate_dataset import DatasetValidationError, validate_dataset
+from .visibility import (
+    VisibilityAssessment,
+    VisibilityGateError,
+    evaluate_task_visibility,
+    quality_metadata,
+)
 
 
 class RenderCancelled(RuntimeGateError):
@@ -43,6 +50,7 @@ class PlannedSample:
     daylight_condition: str
     lighting_intensity_scale: float
     occlusion_band: str
+    occlusion_scenario_level: str | None = None
 
 
 class BlenderProcRenderer:
@@ -67,7 +75,7 @@ class BlenderProcRenderer:
         if code_revision == "unknown":
             raise RuntimeGateError("cannot publish output without a source code revision")
         provenance = {
-            "brief_hash": job.brief.brief_hash,
+            "brief_hash": job.confirmed_brief_hash or job.brief.brief_hash,
             "renderer_identity": self.identity,
             "code_revision": code_revision,
             "blender_version": str(evidence["blender_version"]),
@@ -101,11 +109,32 @@ class BlenderProcRenderer:
                     except (DatasetValidationError, OSError, RuntimeGateError, TypeError, ValueError, KeyError):
                         _quarantine_invalid_resume_sample(sample_root, package_dir)
                     else:
+                        quality = cached_record.get("quality")
+                        if (
+                            job.brief.task is TaskKind.FLOORLINE_HEATMAP
+                            and (
+                                not isinstance(quality, Mapping)
+                                or quality.get("sample_kind") != "trainable"
+                                or quality.get("visibility_status") != "passed"
+                            )
+                            and not (
+                                quality is None
+                                and cached_record.get("manifest_schema_version") in {None, "1.1"}
+                                and job.brief.supports_legacy_brief_hash
+                            )
+                        ):
+                            _quarantine_invalid_resume_sample(sample_root, package_dir)
+                            continue
                         records.append(cached_record)
                         continue
                 else:
                     _quarantine_invalid_resume_sample(sample_root, package_dir)
             sample_root.parent.mkdir(parents=True, exist_ok=True)
+            use_vehicle_occlusion = (
+                job.brief.urban_context.block_id != "legacy_unset"
+                and job.brief.urban_context.street_width is not None
+            )
+            use_combined_occlusion = sample.occlusion_scenario_level is not None
             arguments: list[str] = [
                     "--output-dir",
                     str(sample_root),
@@ -119,25 +148,64 @@ class BlenderProcRenderer:
                     str(sample.seed),
                     "--structure-variants",
                     sample.structure_variant,
+                    "--building-use",
+                    sample.building_use,
                     "--view-band",
                     sample.view_band,
                     "--lighting-variant",
                     _lighting_variant(sample.daylight_condition),
+                    "--daylight-profile",
+                    job.brief.daylight_profile,
+                    "--daylight-condition",
+                    sample.daylight_condition,
                     "--lighting-intensity-scale",
                     str(sample.lighting_intensity_scale),
                     "--material-variant",
                     _material_variant(sample.building_use, sample.seed),
                     "--occlusion-band",
-                    sample.occlusion_band,
+                    "clear" if use_vehicle_occlusion or use_combined_occlusion else sample.occlusion_band,
                     "--render-samples",
                     str(self.render_samples),
                 ]
+            arguments.extend(("--camera-recipe-json", json.dumps(job.brief.camera_recipe.to_dict(), sort_keys=True)))
+            arguments.extend(("--urban-context-json", json.dumps(job.brief.urban_context.to_dict(), sort_keys=True)))
+            if use_combined_occlusion:
+                arguments.extend(
+                    ("--occlusion-scenario-level", sample.occlusion_scenario_level)
+                )
+            elif use_vehicle_occlusion:
+                vehicle_target = _vehicle_target_for_planned_band(sample.occlusion_band)
+                arguments.extend(("--vehicle-occlusion-target", str(vehicle_target)))
             for asset_path in job.brief.asset_paths:
                 arguments.extend(("--asset-path", asset_path))
             summary = self.runtime.run_generator(tuple(arguments))
             validate_render_summary(summary, expected_count=1)
             validate_dataset(sample_root)
-            record = build_task_record(package_dir, sample_root, sample, job.brief)
+            assessment = None
+            if job.brief.task is TaskKind.FLOORLINE_HEATMAP:
+                metadata_path = sample_root / "metadata" / "facade_000000_metadata.json"
+                metadata = load_metadata(metadata_path)
+                assessment = evaluate_task_visibility(
+                    metadata,
+                    sample_root,
+                    job.brief.task_visibility_gate,
+                    task=job.brief.task,
+                )
+                metadata["quality"] = quality_metadata(assessment)
+                write_metadata(metadata_path, metadata)
+                validate_dataset(sample_root)
+                if not assessment.passed:
+                    _write_visibility_diagnostic(
+                        package_dir,
+                        sample_root,
+                        sample,
+                        metadata,
+                        assessment,
+                        summary,
+                        task=job.brief.task,
+                    )
+                    raise VisibilityGateError(sample.sample_id, assessment)
+            record = build_task_record(package_dir, sample_root, sample, job.brief, assessment=assessment)
             validated_record.write_text(
                 json.dumps(
                     {"provenance": provenance, "planned_sample": asdict(sample), "record": record},
@@ -182,10 +250,31 @@ def plan_samples(brief: GenerationBrief) -> list[PlannedSample]:
     uses = _balanced_labels(brief.building_use_distribution, recipe_count, brief.seed)
     splits = _balanced_labels(brief.split_ratio, recipe_count, brief.seed + 1)
     daylight_conditions = _balanced_labels(brief.daylight_distribution, recipe_count, brief.seed + 2)
-    occlusion_bands = _balanced_labels(brief.occlusion_distribution, recipe_count, brief.seed + 3)
+    if brief.urban_context.occlusion_scenario_distribution:
+        scenario_levels: list[str | None] = list(
+            _balanced_labels(
+                brief.urban_context.occlusion_scenario_distribution,
+                recipe_count,
+                brief.seed + 3,
+            )
+        )
+        occlusion_bands = [
+            {
+                "Level0": "clear",
+                "Level1": "light_0_15",
+                "Level2": "moderate_15_30",
+                "Level3": "moderate_15_30",
+            }[str(level)]
+            for level in scenario_levels
+        ]
+    else:
+        scenario_levels = [None] * recipe_count
+        occlusion_bands = _balanced_labels(
+            brief.occlusion_distribution, recipe_count, brief.seed + 3
+        )
     plan: list[PlannedSample] = []
-    for recipe_index, (building_use, split, daylight_condition, occlusion_band) in enumerate(
-        zip(uses, splits, daylight_conditions, occlusion_bands, strict=True)
+    for recipe_index, (building_use, split, daylight_condition, occlusion_band, scenario_level) in enumerate(
+        zip(uses, splits, daylight_conditions, occlusion_bands, scenario_levels, strict=True)
     ):
         recipe_seed = brief.seed + recipe_index
         intensity_rng = random.Random(recipe_seed ^ 0x5A17)
@@ -210,6 +299,7 @@ def plan_samples(brief: GenerationBrief) -> list[PlannedSample]:
                     daylight_condition=daylight_condition,
                     lighting_intensity_scale=lighting_intensity_scale,
                     occlusion_band=occlusion_band,
+                    occlusion_scenario_level=scenario_level,
                 )
             )
     return plan
@@ -220,9 +310,17 @@ def build_task_record(
     seed_root: Path,
     planned: PlannedSample,
     brief: GenerationBrief,
+    assessment: VisibilityAssessment | None = None,
 ) -> dict[str, Any]:
     source_metadata_path = seed_root / "metadata" / "facade_000000_metadata.json"
     metadata = json.loads(source_metadata_path.read_text(encoding="utf-8"))
+    if assessment is None and brief.task is TaskKind.FLOORLINE_HEATMAP:
+        assessment = evaluate_task_visibility(
+            metadata,
+            seed_root,
+            brief.task_visibility_gate,
+            task=brief.task,
+        )
     render_summary = _load_validated_render_summary(seed_root)
     source_prefix = seed_root.relative_to(package_dir).as_posix()
     rgb_path = f"{source_prefix}/{metadata['image']['rgb_path']}"
@@ -243,6 +341,19 @@ def build_task_record(
         else int(metadata["windows"]["instance_count"])
     )
     record = {
+        "manifest_schema_version": (
+            "1.7"
+            if isinstance(metadata.get("scene_truth", {}).get("occlusion_scenario"), Mapping)
+            else "1.6"
+            if isinstance(metadata.get("scene_truth", {}).get("vegetation"), Mapping)
+            else "1.5"
+            if isinstance(metadata.get("scene_truth", {}).get("vehicles"), Mapping)
+            else "1.4"
+            if brief.urban_context.block_id != "legacy_unset" and brief.urban_context.street_width is not None
+            else "1.3"
+            if brief.urban_context.block_id != "legacy_unset"
+            else "1.2" if brief.task is TaskKind.FLOORLINE_HEATMAP else "1.1"
+        ),
         "sample_id": planned.sample_id,
         "recipe_id": planned.recipe_id,
         "split": planned.split,
@@ -256,21 +367,95 @@ def build_task_record(
         "building_use": planned.building_use,
         "view_band": planned.view_band,
         "daylight_condition": planned.daylight_condition,
+        "daylight_profile": brief.daylight_profile,
         "lighting_intensity_scale": planned.lighting_intensity_scale,
         "occlusion_band": planned.occlusion_band,
         "occlusion_ratio": metadata["building"]["occlusion_ratio"],
+        "urban_context": brief.urban_context.to_dict(),
+        "camera_recipe": brief.camera_recipe.to_dict(),
+        "occlusion_contract": {
+            "profile": brief.occlusion_profile,
+            "distribution": dict(brief.occlusion_distribution),
+            "planned_band": planned.occlusion_band,
+        },
+        "procedural_asset_version": brief.procedural_asset_version,
         "visible_floor_count": visible_floor_count,
         "window_count": window_count,
         "scene_truth": metadata.get("scene_truth", {}),
+        "urban_block": metadata.get("scene_truth", {}).get("urban_block") if isinstance(metadata.get("scene_truth", {}), Mapping) else None,
+        "street_network": metadata.get("scene_truth", {}).get("street_network") if isinstance(metadata.get("scene_truth", {}), Mapping) else None,
+        "vehicles": metadata.get("scene_truth", {}).get("vehicles") if isinstance(metadata.get("scene_truth", {}), Mapping) else None,
+        "vehicle_occlusion": metadata.get("scene_truth", {}).get("vehicle_occlusion") if isinstance(metadata.get("scene_truth", {}), Mapping) else None,
+        "vegetation": metadata.get("scene_truth", {}).get("vegetation") if isinstance(metadata.get("scene_truth", {}), Mapping) else None,
+        "vegetation_safety": metadata.get("scene_truth", {}).get("vegetation_safety") if isinstance(metadata.get("scene_truth", {}), Mapping) else None,
+        "street_furniture": metadata.get("scene_truth", {}).get("street_furniture") if isinstance(metadata.get("scene_truth", {}), Mapping) else None,
+        "occlusion_scenario": metadata.get("scene_truth", {}).get("occlusion_scenario") if isinstance(metadata.get("scene_truth", {}), Mapping) else None,
+        "scenario_id": metadata.get("scene_truth", {}).get("scenario_id") if isinstance(metadata.get("scene_truth", {}), Mapping) else None,
         "render_parameters": metadata["generation_params"],
-        "visibility_score": _task_visibility_score(brief.task, metadata),
+        "visibility_score": (
+            float(assessment.metrics["total_visible_ratio"])
+            if assessment is not None
+            else _task_visibility_score(brief.task, metadata)
+        ),
         "source_labels": {
             "window_instance_mask_path": f"{source_prefix}/{labels['window_instance_mask_path']}",
             "floorline_heatmap_path": f"{source_prefix}/{labels['floorline_heatmap_path']}",
         },
     }
+    target_building_id = metadata.get("building", {}).get("target_building_id")
+    if target_building_id is not None:
+        record["target_building_id"] = target_building_id
+    if assessment is not None:
+        record["quality"] = quality_metadata(assessment)
+        record["task_visibility_gate"] = brief.task_visibility_gate.to_dict()
     record["task_artifact_sha256"] = task_artifact_sha256(package_dir, record)
     return record
+
+
+def _write_visibility_diagnostic(
+    package_dir: Path,
+    sample_root: Path,
+    planned: PlannedSample,
+    metadata: Mapping[str, Any],
+    assessment: VisibilityAssessment,
+    summary: Mapping[str, Any],
+    *,
+    task: TaskKind,
+) -> None:
+    """Move a failed sample out of the trainable tree and retain its evidence."""
+
+    diagnostic_root = package_dir / "diagnostics" / "seed_samples"
+    diagnostic_root.mkdir(parents=True, exist_ok=True)
+    destination = diagnostic_root / planned.sample_id
+    if destination.exists():
+        import shutil
+
+        shutil.rmtree(destination)
+    sample_root.replace(destination)
+    source_prefix = destination.relative_to(package_dir).as_posix()
+    record = {
+        "sample_id": planned.sample_id,
+        "recipe_id": planned.recipe_id,
+        "split": planned.split,
+        "task": task.value,
+        "building_use": planned.building_use,
+        "view_band": planned.view_band,
+        "daylight_condition": planned.daylight_condition,
+        "daylight_profile": metadata.get("generation_params", {}).get("daylight_profile", "daylight_diverse"),
+        "occlusion_band": planned.occlusion_band,
+        "source_metadata_path": f"{source_prefix}/metadata/facade_000000_metadata.json",
+        "render_summary": dict(summary),
+        "render_parameters": metadata.get("generation_params", {}),
+        "quality": quality_metadata(assessment),
+    }
+    diagnostics_dir = package_dir / "diagnostics"
+    (diagnostics_dir / f"{planned.sample_id}.json").write_text(
+        json.dumps(record, indent=2, sort_keys=True),
+        encoding="utf-8",
+    )
+    manifest = diagnostics_dir / "diagnostic_manifest.jsonl"
+    with manifest.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record, sort_keys=True) + "\n")
 
 
 def _task_annotation(
@@ -465,6 +650,7 @@ def validate_task_records(
     planned_by_id = {sample.sample_id: sample for sample in plan_samples(brief)}
     recipes: dict[str, tuple[str, set[str]]] = {}
     for record in records:
+        _validate_manifest_contract(record, brief)
         if record.get("task") != brief.task.value:
             raise RuntimeGateError("package mixes task datasets")
         if record.get("render_backend") != "blenderproc_blender" or record.get("used_projection_fallback") is not False:
@@ -483,8 +669,23 @@ def validate_task_records(
             raise RuntimeGateError("a Building Recipe has duplicate camera view bands")
         views.add(view_band)
         score = record.get("visibility_score")
-        if not isinstance(score, (int, float)) or float(score) < brief.task_visibility_threshold:
+        quality = record.get("quality")
+        uses_floorline_gate = (
+            brief.task is TaskKind.FLOORLINE_HEATMAP
+            and isinstance(quality, Mapping)
+            and quality.get("gate_version") == brief.task_visibility_gate.gate_version
+        )
+        if not uses_floorline_gate and (
+            not isinstance(score, (int, float)) or float(score) < brief.task_visibility_threshold
+        ):
             raise RuntimeGateError("sample does not meet the confirmed task visibility threshold")
+        if brief.task is TaskKind.FLOORLINE_HEATMAP:
+            if not (
+                quality is None
+                and record.get("manifest_schema_version") in {None, "1.1"}
+                and brief.supports_legacy_brief_hash
+            ):
+                _validate_floorline_quality_record(record, brief)
         truth = record.get("scene_truth")
         if not isinstance(truth, Mapping) or truth.get("component_mask_origin") != "blender_object_index_pass":
             raise RuntimeGateError("sample lacks Blender object-index scene truth")
@@ -524,6 +725,207 @@ def validate_task_records(
         for _recipe_id, (_split, views) in recipes.items():
             if views != expected_views:
                 raise RuntimeGateError("each Building Recipe must contain the complete confirmed view family")
+
+
+def _validate_manifest_contract(record: Mapping[str, Any], brief: GenerationBrief) -> None:
+    """Accept legacy records while strictly validating versioned BR-01 fields."""
+
+    schema_version = record.get("manifest_schema_version")
+    if schema_version is None:
+        if not brief.supports_legacy_brief_hash:
+            raise RuntimeGateError("legacy package record cannot represent the confirmed urban context contract")
+        return
+    if schema_version not in {"1.1", "1.2", "1.3", "1.4", "1.5", "1.6", "1.7"}:
+        raise RuntimeGateError("package record has an unsupported manifest_schema_version")
+    if schema_version == "1.3" and brief.urban_context.block_id == "legacy_unset":
+        raise RuntimeGateError("manifest_schema_version 1.3 requires an urban block brief")
+    if schema_version in {"1.3", "1.4", "1.5", "1.6", "1.7"}:
+        urban_block = record.get("urban_block")
+        scene_truth = record.get("scene_truth")
+        scene_urban_block = scene_truth.get("urban_block") if isinstance(scene_truth, Mapping) else None
+        target_building_id = record.get("target_building_id")
+        if not isinstance(urban_block, Mapping):
+            raise RuntimeGateError("manifest_schema_version 1.3 requires urban_block evidence")
+        if not isinstance(scene_urban_block, Mapping):
+            raise RuntimeGateError("manifest_schema_version 1.3 requires scene_truth urban_block evidence")
+        if not isinstance(target_building_id, str) or not target_building_id.strip():
+            raise RuntimeGateError("manifest_schema_version 1.3 requires target_building_id")
+        if urban_block.get("target_building_id") != target_building_id:
+            raise RuntimeGateError("package target_building_id does not match urban_block evidence")
+        if scene_urban_block.get("target_building_id") != target_building_id:
+            raise RuntimeGateError("package target_building_id does not match scene_truth urban_block evidence")
+    if schema_version in {"1.4", "1.5", "1.6", "1.7"}:
+        if brief.urban_context.block_id == "legacy_unset":
+            raise RuntimeGateError("manifest_schema_version 1.4 requires an urban block brief")
+        if brief.urban_context.street_width is None:
+            raise RuntimeGateError("manifest_schema_version 1.4 requires an explicit street width")
+        street_network = record.get("street_network")
+        scene_truth = record.get("scene_truth")
+        scene_street_network = scene_truth.get("street_network") if isinstance(scene_truth, Mapping) else None
+        if not isinstance(street_network, Mapping):
+            raise RuntimeGateError("manifest_schema_version 1.4 requires street_network evidence")
+        if not isinstance(scene_street_network, Mapping) or street_network != scene_street_network:
+            raise RuntimeGateError("package street_network does not match scene_truth evidence")
+        roads = street_network.get("road_segments")
+        if not isinstance(roads, list) or not roads:
+            raise RuntimeGateError("manifest_schema_version 1.4 requires road segment evidence")
+        main_road = roads[0]
+        if not isinstance(main_road, Mapping):
+            raise RuntimeGateError("manifest_schema_version 1.4 requires a valid main road record")
+        road_width = main_road.get("width")
+        if isinstance(road_width, bool) or not isinstance(road_width, (int, float)):
+            raise RuntimeGateError("manifest_schema_version 1.4 requires a numeric main road width")
+        if not math.isclose(
+            float(road_width),
+            float(brief.urban_context.street_width),
+            abs_tol=1e-6,
+        ):
+            raise RuntimeGateError("package street width does not match the confirmed urban context")
+    if schema_version in {"1.5", "1.6"}:
+        vehicles = record.get("vehicles")
+        vehicle_occlusion = record.get("vehicle_occlusion")
+        scene_truth = record.get("scene_truth")
+        if not isinstance(scene_truth, Mapping):
+            raise RuntimeGateError("manifest_schema_version 1.5 requires scene_truth evidence")
+        if not isinstance(vehicles, Mapping) or vehicles != scene_truth.get("vehicles"):
+            raise RuntimeGateError("package vehicles do not match scene_truth evidence")
+        if not isinstance(vehicle_occlusion, Mapping) or vehicle_occlusion != scene_truth.get("vehicle_occlusion"):
+            raise RuntimeGateError("package vehicle_occlusion does not match scene_truth evidence")
+        if vehicle_occlusion.get("status") != "passed" or vehicle_occlusion.get("sample_kind") != "trainable":
+            raise RuntimeGateError("diagnostic vehicle occlusion samples cannot enter a trainable package")
+        total_ratio = record.get("occlusion_ratio")
+        if isinstance(total_ratio, bool) or not isinstance(total_ratio, (int, float)) or float(total_ratio) > 0.30:
+            raise RuntimeGateError("vehicle sample exceeds the frozen 30% trainable occlusion limit")
+    if schema_version == "1.7":
+        vehicles = record.get("vehicles")
+        scene_truth = record.get("scene_truth")
+        if not isinstance(scene_truth, Mapping):
+            raise RuntimeGateError("manifest_schema_version 1.7 requires scene_truth evidence")
+        if not isinstance(vehicles, Mapping) or vehicles != scene_truth.get("vehicles"):
+            raise RuntimeGateError("package vehicles do not match scene_truth evidence")
+        vehicle_occlusion = record.get("vehicle_occlusion")
+        if vehicle_occlusion is not None and vehicle_occlusion != scene_truth.get("vehicle_occlusion"):
+            raise RuntimeGateError("package vehicle_occlusion does not match scene_truth evidence")
+    if schema_version == "1.6":
+        vegetation = record.get("vegetation")
+        safety = record.get("vegetation_safety")
+        scene_truth = record.get("scene_truth")
+        if not isinstance(scene_truth, Mapping):
+            raise RuntimeGateError("manifest_schema_version 1.6 requires scene_truth evidence")
+        if not isinstance(vegetation, Mapping) or vegetation != scene_truth.get("vegetation"):
+            raise RuntimeGateError("package vegetation does not match scene_truth evidence")
+        if not isinstance(safety, Mapping) or safety != scene_truth.get("vegetation_safety"):
+            raise RuntimeGateError("package vegetation_safety does not match scene_truth evidence")
+        if not math.isclose(
+            float(vegetation.get("density", -1.0)),
+            float(brief.urban_context.vegetation_density),
+            abs_tol=1e-9,
+        ):
+            raise RuntimeGateError("package vegetation density does not match the confirmed urban context")
+        if safety.get("status") != "passed" or safety.get("sample_kind") != "trainable":
+            raise RuntimeGateError("diagnostic vegetation samples cannot enter a trainable package")
+        facade_ratio = safety.get("vegetation_facade_occlusion_ratio")
+        floorline_ratio = safety.get("vegetation_floorline_occlusion_ratio")
+        window_ratio = safety.get("max_window_occlusion_ratio")
+        for value, label, maximum in (
+            (facade_ratio, "facade", 0.15),
+            (floorline_ratio, "floorline", 0.15),
+            (window_ratio, "window", 0.30),
+        ):
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or float(value) > maximum:
+                raise RuntimeGateError(f"vegetation {label} occlusion exceeds the frozen safety limit")
+        total_ratio = record.get("occlusion_ratio")
+        if isinstance(total_ratio, bool) or not isinstance(total_ratio, (int, float)) or float(total_ratio) > 0.30:
+            raise RuntimeGateError("vegetation sample exceeds the frozen 30% trainable occlusion limit")
+    if schema_version == "1.7":
+        scene_truth = record.get("scene_truth")
+        furniture = record.get("street_furniture")
+        scenario = record.get("occlusion_scenario")
+        scenario_id = record.get("scenario_id")
+        if not isinstance(scene_truth, Mapping):
+            raise RuntimeGateError("manifest_schema_version 1.7 requires scene_truth evidence")
+        if not isinstance(furniture, Mapping) or furniture != scene_truth.get("street_furniture"):
+            raise RuntimeGateError("package street_furniture does not match scene_truth evidence")
+        if not isinstance(scenario, Mapping) or scenario != scene_truth.get("occlusion_scenario"):
+            raise RuntimeGateError("package occlusion_scenario does not match scene_truth evidence")
+        if not isinstance(scenario_id, str) or scenario_id != scenario.get("scenario_id"):
+            raise RuntimeGateError("package scenario_id does not match occlusion_scenario evidence")
+        if scene_truth.get("scenario_id") != scenario_id:
+            raise RuntimeGateError("package scenario_id does not match scene_truth evidence")
+        vegetation = record.get("vegetation")
+        safety = record.get("vegetation_safety")
+        if not isinstance(vegetation, Mapping) or vegetation != scene_truth.get("vegetation"):
+            raise RuntimeGateError("package vegetation does not match scene_truth evidence")
+        if not isinstance(safety, Mapping) or safety != scene_truth.get("vegetation_safety"):
+            raise RuntimeGateError("package vegetation_safety does not match scene_truth evidence")
+        actual_vegetation_density = vegetation.get("density")
+        if (
+            isinstance(actual_vegetation_density, bool)
+            or not isinstance(actual_vegetation_density, (int, float))
+            or not 0.0
+            <= float(actual_vegetation_density)
+            <= float(brief.urban_context.vegetation_density) + 1e-9
+        ):
+            raise RuntimeGateError(
+                "package vegetation density exceeds the confirmed urban context"
+            )
+        if safety.get("status") != "passed" or safety.get("sample_kind") != "trainable":
+            raise RuntimeGateError("diagnostic vegetation samples cannot enter a trainable package")
+        actual_furniture_density = furniture.get("density")
+        if (
+            isinstance(actual_furniture_density, bool)
+            or not isinstance(actual_furniture_density, (int, float))
+            or not 0.0
+            <= float(actual_furniture_density)
+            <= float(brief.urban_context.street_furniture_density) + 1e-9
+        ):
+            raise RuntimeGateError(
+                "package street furniture density exceeds the confirmed urban context"
+            )
+        if scenario.get("status") != "passed" or scenario.get("sample_kind") != "trainable":
+            raise RuntimeGateError("diagnostic occlusion scenarios cannot enter a trainable package")
+        ratio = scenario.get("combined_floorline_occlusion_ratio")
+        if isinstance(ratio, bool) or not isinstance(ratio, (int, float)) or float(ratio) > 0.30:
+            raise RuntimeGateError("combined sample exceeds the frozen 30% trainable occlusion limit")
+        total_ratio = record.get("occlusion_ratio")
+        if (
+            isinstance(total_ratio, bool)
+            or not isinstance(total_ratio, (int, float))
+            or float(total_ratio) > 0.30
+        ):
+            raise RuntimeGateError(
+                "combined sample total foreground occlusion exceeds the frozen 30% trainable limit"
+            )
+    if schema_version == "1.2":
+        if record.get("task") != TaskKind.FLOORLINE_HEATMAP.value:
+            raise RuntimeGateError("manifest_schema_version 1.2 is reserved for floorline visibility gates")
+        if record.get("task_visibility_gate") != brief.task_visibility_gate.to_dict():
+            raise RuntimeGateError("package record task_visibility_gate does not match the confirmed brief")
+    if record.get("urban_context") != brief.urban_context.to_dict():
+        raise RuntimeGateError("package record urban_context does not match the confirmed brief")
+    if record.get("camera_recipe") != brief.camera_recipe.to_dict():
+        raise RuntimeGateError("package record camera_recipe does not match the confirmed brief")
+    expected_occlusion = {
+        "profile": brief.occlusion_profile,
+        "distribution": dict(brief.occlusion_distribution),
+        "planned_band": record.get("occlusion_band"),
+    }
+    if record.get("occlusion_contract") != expected_occlusion:
+        raise RuntimeGateError("package record occlusion_contract does not match its confirmed plan")
+    if record.get("procedural_asset_version") != brief.procedural_asset_version:
+        raise RuntimeGateError("package record procedural_asset_version does not match the confirmed brief")
+
+
+def _validate_floorline_quality_record(record: Mapping[str, Any], brief: GenerationBrief) -> None:
+    quality = record.get("quality")
+    if not isinstance(quality, Mapping):
+        raise RuntimeGateError("floorline sample lacks visibility gate evidence")
+    if quality.get("sample_kind") != "trainable" or quality.get("visibility_status") != "passed":
+        raise RuntimeGateError("diagnostic sample cannot enter a training package")
+    if quality.get("gate_version") != brief.task_visibility_gate.gate_version:
+        raise RuntimeGateError("sample visibility gate version does not match the confirmed brief")
+    if quality.get("failed_checks"):
+        raise RuntimeGateError("trainable sample contains visibility gate failures")
 
 
 def _validate_lighting_intensity(
@@ -807,6 +1209,12 @@ def write_qa_summary(package_dir: Path, records: Sequence[Mapping[str, Any]], br
             "mean": sum(float(record["visibility_score"]) for record in records) / len(records),
             "threshold": brief.task_visibility_threshold,
         },
+        "visibility_gate": {
+            "version": brief.task_visibility_gate.gate_version,
+            "thresholds": brief.task_visibility_gate.to_dict(),
+            "trainable_sample_count": len(records),
+            "diagnostic_sample_count": 0,
+        },
         "occlusion_ratio": {
             "maximum": max(float(record["occlusion_ratio"]) for record in records),
             "bands": {
@@ -885,6 +1293,14 @@ def _validate_occlusion_band(band: str, value: Any) -> None:
         raise RuntimeGateError("moderate occlusion sample is outside its 15–30% contract")
     if band not in OCCLUSION_BANDS:
         raise RuntimeGateError("sample has an unknown occlusion band")
+
+
+def _vehicle_target_for_planned_band(band: str) -> float:
+    targets = {"clear": 0.0, "light_0_15": 0.10, "moderate_15_30": 0.30}
+    try:
+        return targets[band]
+    except KeyError as exc:
+        raise RuntimeGateError("sample has an unknown occlusion band") from exc
 
 
 def _balanced_labels(distribution: Mapping[str, float], count: int, seed: int) -> list[str]:

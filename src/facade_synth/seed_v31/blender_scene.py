@@ -7,10 +7,12 @@ from typing import Literal
 
 import numpy as np
 
+from facade_synth.contracts import BUILDING_USES, CameraRecipe, FloorSpec
 from facade_synth.seed_v31.projection import project_points_px
 
 
 Archetype = Literal["slab_flat_roof", "tower_flat_roof", "podium_tower", "commercial_grid"]
+FloorMode = Literal["layered", "uniform_legacy"]
 ARCHETYPES: tuple[Archetype, ...] = (
     "slab_flat_roof",
     "tower_flat_roof",
@@ -34,6 +36,26 @@ class Window3D:
     floor_index: int
     column_index: int
     corners_world: WindowCorners3D
+
+
+@dataclass(frozen=True)
+class FloorBoundary3D:
+    stable_id: str
+    lower_floor_id: int
+    upper_floor_id: int
+    points_world: tuple[Point3D, Point3D]
+
+    def __post_init__(self) -> None:
+        expected_id = f"floor_boundary_f{self.lower_floor_id:03d}_f{self.upper_floor_id:03d}"
+        if self.stable_id != expected_id:
+            raise ValueError(f"stable_id must be {expected_id}")
+        if self.lower_floor_id < 0 or self.upper_floor_id != self.lower_floor_id + 1:
+            raise ValueError("floor boundary floor IDs must be consecutive non-negative values")
+        points = np.asarray(self.points_world, dtype=np.float64)
+        if points.shape != (2, 3) or not np.isfinite(points).all():
+            raise ValueError("points_world must contain two finite 3D points")
+        if np.allclose(points[0], points[1]):
+            raise ValueError("floor boundary points must be distinct")
 
 
 @dataclass(frozen=True)
@@ -84,6 +106,57 @@ class FacadeSceneSpec:
     camera_view: CameraView
     material_variant: str
     lighting_variant: str
+    floors: tuple[FloorSpec, ...] = ()
+    building_use: str = "residential"
+    floor_mode: FloorMode = "uniform_legacy"
+    floor_boundaries: tuple[FloorBoundary3D, ...] = ()
+    camera_recipe: CameraRecipe = CameraRecipe()
+    daylight_profile: str = "daylight_diverse"
+    daylight_condition: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.building_use not in BUILDING_USES:
+            raise ValueError(f"unsupported building_use: {self.building_use}")
+        if self.floor_mode not in {"layered", "uniform_legacy"}:
+            raise ValueError("floor_mode must be layered or uniform_legacy")
+        if self.floor_count < 1:
+            raise ValueError("floor_count must be positive")
+        if self.story_height_m <= 0.0:
+            raise ValueError("story_height_m must be positive")
+        if self.floors:
+            _validate_floor_specs(self.floors, self.floor_count)
+        if self.floor_boundaries:
+            _validate_floor_boundaries(self.floor_boundaries, self.floorline_segments_world, self.floor_count)
+        if self.daylight_profile not in {"daylight_diverse", "controlled_daylight"}:
+            raise ValueError("daylight_profile must be daylight_diverse or controlled_daylight")
+        daylight_condition = self.daylight_condition or _daylight_condition_for_variant(self.lighting_variant)
+        if daylight_condition not in {"clear", "overcast", "warm_low_angle", "backlit"}:
+            raise ValueError("daylight_condition must be clear, overcast, warm_low_angle, or backlit")
+        object.__setattr__(self, "daylight_condition", daylight_condition)
+
+    @property
+    def resolved_floors(self) -> tuple[FloorSpec, ...]:
+        if self.floors:
+            return self.floors
+        return _uniform_floor_specs(self.floor_count, self.story_height_m)
+
+    @property
+    def total_height_m(self) -> float:
+        return round(sum(floor.floor_height for floor in self.resolved_floors), 3)
+
+    @property
+    def resolved_floor_boundaries(self) -> tuple[FloorBoundary3D, ...]:
+        if self.floor_boundaries:
+            return self.floor_boundaries
+        return tuple(
+            FloorBoundary3D(
+                stable_id=f"floor_boundary_f{index - 1:03d}_f{index:03d}",
+                lower_floor_id=index - 1,
+                upper_floor_id=index,
+                points_world=segment,
+            )
+            for index, segment in enumerate(self.floorline_segments_world, start=1)
+        )
 
 
 def sample_scene_spec(
@@ -96,6 +169,11 @@ def sample_scene_spec(
     view_band: str | None = None,
     lighting_variant: str | None = None,
     material_variant: str | None = None,
+    building_use: str | None = None,
+    floor_mode: FloorMode = "layered",
+    camera_recipe: CameraRecipe | None = None,
+    daylight_profile: str = "daylight_diverse",
+    daylight_condition: str | None = None,
 ) -> FacadeSceneSpec:
     rng = random.Random(seed)
     selected = archetype or rng.choice(ARCHETYPES)
@@ -119,9 +197,20 @@ def sample_scene_spec(
         columns = rng.randrange(5, 12)
         width_m = round(rng.uniform(22.0, 42.0), 3)
 
-    story_height_m = round(rng.uniform(2.8, 4.2), 3)
+    legacy_story_height_m = round(rng.uniform(2.8, 4.2), 3)
     depth_m = round(rng.uniform(8.0, 16.0), 3)
-    height_m = floor_count * story_height_m
+    selected_building_use = building_use or _building_use_for_archetype(selected)
+    if selected_building_use not in BUILDING_USES:
+        raise ValueError(f"unsupported building_use: {selected_building_use}")
+    floors = _sample_floor_specs(
+        floor_count=floor_count,
+        building_use=selected_building_use,
+        legacy_story_height_m=legacy_story_height_m,
+        seed=seed,
+        floor_mode=floor_mode,
+    )
+    height_m = round(sum(floor.floor_height for floor in floors), 3)
+    story_height_m = round(height_m / floor_count, 3)
     facade_y = 0.0
     left_x = -width_m / 2.0
     right_x = width_m / 2.0
@@ -132,13 +221,19 @@ def sample_scene_spec(
         (right_x, facade_y, height_m),
         (left_x, facade_y, height_m),
     )
-    floorlines = tuple(
-        (
-            (left_x, facade_y - 0.02, story_height_m * index),
-            (right_x, facade_y - 0.02, story_height_m * index),
+    floor_boundaries = tuple(
+        FloorBoundary3D(
+            stable_id=f"floor_boundary_f{index - 1:03d}_f{index:03d}",
+            lower_floor_id=index - 1,
+            upper_floor_id=index,
+            points_world=(
+                (left_x, facade_y - 0.02, floors[index - 1].floor_top),
+                (right_x, facade_y - 0.02, floors[index - 1].floor_top),
+            ),
         )
         for index in range(1, floor_count)
     )
+    floorlines = tuple(boundary.points_world for boundary in floor_boundaries)
     roofline: tuple[Point3D, Point3D] = (
         (left_x, facade_y - 0.02, height_m),
         (right_x, facade_y - 0.02, height_m),
@@ -148,12 +243,40 @@ def sample_scene_spec(
         (right_x, facade_y - 0.02, 0.0),
     )
 
-    windows = _make_windows(rng, floor_count, columns, width_m, story_height_m, facade_y)
+    windows = _make_windows(rng, floors, columns, width_m, facade_y)
     azimuth_deg, elevation_deg = _camera_angles(rng, view_band)
-    distance_m = rng.uniform(30.0, 52.0)
+    resolved_camera_recipe = camera_recipe or CameraRecipe()
+    camera_source = resolved_camera_recipe.source
+    if camera_source == "mobile_ground":
+        camera_height_m = resolved_camera_recipe.camera_height or resolved_camera_recipe.height or 1.6
+    elif camera_source == "vehicle_mounted":
+        camera_height_m = resolved_camera_recipe.vehicle_height or resolved_camera_recipe.height or 1.8
+    else:
+        camera_height_m = resolved_camera_recipe.height or height_m * 0.42
+    requested_azimuth = resolved_camera_recipe.view_angle
+    if requested_azimuth is None:
+        requested_azimuth = resolved_camera_recipe.angle
+    if requested_azimuth is not None:
+        azimuth_deg = float(requested_azimuth)
+    distance_m = float(resolved_camera_recipe.distance or rng.uniform(30.0, 52.0))
+    if resolved_camera_recipe.pitch is not None:
+        elevation_deg = float(resolved_camera_recipe.pitch)
+    camera_eye = _camera_eye(
+        width_m,
+        height_m,
+        distance_m,
+        azimuth_deg,
+        elevation_deg,
+        camera_height_m if camera_source != "unspecified" else None,
+    )
+    camera_target_height = (
+        height_m * 0.48 + math.tan(math.radians(float(resolved_camera_recipe.pitch))) * distance_m
+        if camera_source != "unspecified" and resolved_camera_recipe.pitch is not None
+        else height_m * 0.48
+    )
     world_to_camera = _look_at_world_to_camera(
-        eye=_camera_eye(width_m, height_m, distance_m, azimuth_deg, elevation_deg),
-        target=np.array([0.0, 0.0, height_m * 0.48], dtype=np.float64),
+        eye=camera_eye,
+        target=np.array([0.0, 0.0, camera_target_height], dtype=np.float64),
     )
     intrinsics = _fit_intrinsics_to_facade(
         facade_corners=facade_corners,
@@ -161,6 +284,15 @@ def sample_scene_spec(
         width_px=width_px,
         height_px=height_px,
     )
+    if resolved_camera_recipe.focal_length is not None:
+        requested_focal_px = float(resolved_camera_recipe.focal_length) * float(width_px) / SENSOR_WIDTH_MM
+        focal_px = min(requested_focal_px, intrinsics.fx)
+        intrinsics = CameraIntrinsics(
+            fx=focal_px,
+            fy=focal_px,
+            cx=float(width_px) / 2.0,
+            cy=float(height_px) / 2.0,
+        )
     view = CameraView(
         azimuth_deg=float(azimuth_deg),
         elevation_deg=float(elevation_deg),
@@ -190,6 +322,13 @@ def sample_scene_spec(
         or rng.choice(("concrete_light", "brick_warm", "stucco_cool", "painted_panel")),
         lighting_variant=lighting_variant
         or rng.choice(("overcast", "morning_side", "late_afternoon", "soft_front")),
+        floors=floors,
+        building_use=selected_building_use,
+        floor_mode=floor_mode,
+        floor_boundaries=floor_boundaries,
+        camera_recipe=resolved_camera_recipe,
+        daylight_profile=daylight_profile,
+        daylight_condition=daylight_condition or _daylight_condition_for_variant(lighting_variant or "overcast"),
     )
 
 
@@ -207,19 +346,21 @@ def _camera_angles(rng: random.Random, view_band: str | None) -> tuple[float, fl
 
 def _make_windows(
     rng: random.Random,
-    floors: int,
+    floors: tuple[FloorSpec, ...],
     columns: int,
     width_m: float,
-    story_height_m: float,
     facade_y: float,
 ) -> list[Window3D]:
     windows: list[Window3D] = []
     cell_w = width_m / columns
     window_w = cell_w * rng.uniform(0.42, 0.62)
-    window_h = story_height_m * rng.uniform(0.34, 0.50)
+    window_height_ratio = rng.uniform(0.34, 0.50)
     instance_id = 1
-    for floor_index in range(floors):
-        z_center = floor_index * story_height_m + story_height_m * 0.55
+    for floor in floors:
+        floor_index = floor.floor_id
+        ratio = window_height_ratio * (0.76 if floor.floor_type == "mechanical" else 1.0)
+        window_h = floor.floor_height * ratio
+        z_center = floor.floor_bottom + floor.floor_height * 0.55
         for column_index in range(columns):
             x_center = -width_m / 2.0 + cell_w * (column_index + 0.5)
             x0 = x_center - window_w / 2.0
@@ -242,6 +383,136 @@ def _make_windows(
             )
             instance_id += 1
     return windows
+
+
+def _sample_floor_specs(
+    *,
+    floor_count: int,
+    building_use: str,
+    legacy_story_height_m: float,
+    seed: int,
+    floor_mode: FloorMode,
+) -> tuple[FloorSpec, ...]:
+    if floor_mode == "uniform_legacy":
+        return _uniform_floor_specs(floor_count, legacy_story_height_m)
+    if floor_mode != "layered":
+        raise ValueError("floor_mode must be layered or uniform_legacy")
+
+    floor_rng = random.Random(seed ^ 0xF102_2026)
+    floor_types = _floor_types_for_building_use(building_use, floor_count)
+    floors: list[FloorSpec] = []
+    elevation = 0.0
+    for floor_id, floor_type in enumerate(floor_types):
+        minimum, maximum = _floor_height_range(building_use, floor_type)
+        height = round(floor_rng.uniform(minimum, maximum), 3)
+        floor = FloorSpec(
+            floor_id=floor_id,
+            floor_type=floor_type,
+            height=height,
+            elevation=elevation,
+        )
+        floors.append(floor)
+        elevation = floor.floor_top
+    return tuple(floors)
+
+
+def _uniform_floor_specs(floor_count: int, story_height_m: float) -> tuple[FloorSpec, ...]:
+    floors: list[FloorSpec] = []
+    elevation = 0.0
+    for floor_id in range(floor_count):
+        floor = FloorSpec(
+            floor_id=floor_id,
+            floor_type="standard",
+            height=story_height_m,
+            elevation=elevation,
+        )
+        floors.append(floor)
+        elevation = floor.floor_top
+    return tuple(floors)
+
+
+def _floor_types_for_building_use(building_use: str, floor_count: int) -> list[str]:
+    floor_types = ["standard"] * floor_count
+    if building_use == "residential":
+        if floor_count >= 8:
+            floor_types[-2] = "mechanical"
+    elif building_use == "office":
+        floor_types[0] = "double_height"
+        if floor_count >= 8:
+            floor_types[-2] = "mechanical"
+        if floor_count >= 10:
+            floor_types[floor_count // 2] = "transfer"
+    elif building_use == "commercial":
+        floor_types[0] = "commercial_ground"
+        if floor_count >= 4:
+            floor_types[1] = "double_height"
+        if floor_count >= 7:
+            floor_types[-1] = "mechanical"
+    elif building_use == "mixed_use":
+        commercial_count = min(2, max(1, floor_count // 5))
+        for index in range(commercial_count):
+            floor_types[index] = "commercial_ground"
+        if commercial_count < floor_count:
+            floor_types[commercial_count] = "transfer"
+        if floor_count >= 8:
+            floor_types[-2] = "mechanical"
+    else:
+        raise ValueError(f"unsupported building_use: {building_use}")
+    return floor_types
+
+
+def _floor_height_range(building_use: str, floor_type: str) -> tuple[float, float]:
+    if floor_type == "commercial_ground":
+        return 4.2, 6.0
+    if floor_type == "double_height":
+        return (5.4, 6.6) if building_use == "residential" else (6.0, 9.0)
+    if floor_type == "mechanical":
+        return 2.6, 4.0
+    if floor_type == "transfer":
+        return 4.0, 5.5
+    standard_ranges = {
+        "residential": (2.8, 3.3),
+        "office": (3.3, 4.2),
+        "commercial": (3.6, 4.8),
+        "mixed_use": (3.0, 3.8),
+    }
+    return standard_ranges[building_use]
+
+
+def _building_use_for_archetype(archetype: Archetype) -> str:
+    if archetype == "commercial_grid":
+        return "office"
+    if archetype == "podium_tower":
+        return "mixed_use"
+    return "residential"
+
+
+def _validate_floor_specs(floors: tuple[FloorSpec, ...], floor_count: int) -> None:
+    if len(floors) != floor_count:
+        raise ValueError("floors length must match floor_count")
+    previous_top = 0.0
+    for expected_id, floor in enumerate(floors):
+        if floor.floor_id != expected_id:
+            raise ValueError("floor_id values must be unique and contiguous from 0")
+        if not math.isclose(floor.floor_bottom, previous_top, abs_tol=1e-9):
+            raise ValueError("floors must be ordered without gaps or overlaps")
+        previous_top = floor.floor_top
+
+
+def _validate_floor_boundaries(
+    boundaries: tuple[FloorBoundary3D, ...],
+    legacy_segments: tuple[tuple[Point3D, Point3D], ...],
+    floor_count: int,
+) -> None:
+    if len(boundaries) != max(floor_count - 1, 0):
+        raise ValueError("floor_boundaries length must be floor_count - 1")
+    if len(legacy_segments) != len(boundaries):
+        raise ValueError("floor_boundaries must match floorline_segments_world")
+    for index, (boundary, legacy_segment) in enumerate(zip(boundaries, legacy_segments)):
+        if boundary.lower_floor_id != index or boundary.upper_floor_id != index + 1:
+            raise ValueError("floor boundaries must be ordered by consecutive floor IDs")
+        if boundary.points_world != legacy_segment:
+            raise ValueError("floor boundary points must match floorline_segments_world")
 
 
 def _fit_intrinsics_to_facade(
@@ -285,14 +556,29 @@ def _camera_eye(
     distance_m: float,
     azimuth_deg: float,
     elevation_deg: float,
+    camera_height_m: float | None = None,
 ) -> np.ndarray:
     del width_m
     azimuth = math.radians(azimuth_deg)
     elevation = math.radians(elevation_deg)
     x = math.sin(azimuth) * distance_m
     y = -math.cos(azimuth) * distance_m
-    z = height_m * 0.42 + math.sin(elevation) * distance_m
+    base_height = height_m * 0.42 if camera_height_m is None else float(camera_height_m)
+    z = (
+        base_height
+        if camera_height_m is not None
+        else base_height + math.sin(elevation) * distance_m
+    )
     return np.array([x, y, z], dtype=np.float64)
+
+
+def _daylight_condition_for_variant(variant: str) -> str:
+    return {
+        "morning_side": "clear",
+        "overcast": "overcast",
+        "late_afternoon": "warm_low_angle",
+        "soft_front": "backlit",
+    }.get(variant, "clear")
 
 
 def _look_at_world_to_camera(eye: np.ndarray, target: np.ndarray) -> np.ndarray:
@@ -411,7 +697,7 @@ def _clear_blender_scene(bpy) -> None:
 
 
 def _create_body(bpy, spec: FacadeSceneSpec):
-    height_m = spec.floor_count * spec.story_height_m
+    height_m = spec.total_height_m
     bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0.0, spec.depth_m / 2.0, height_m / 2.0))
     body = bpy.context.object
     body.name = "facade_body"
@@ -458,35 +744,106 @@ def _create_windows(bpy, spec: FacadeSceneSpec) -> list:
     return objects
 
 
-def _create_ground(bpy, spec: FacadeSceneSpec):
+def _create_ground(bpy, spec: FacadeSceneSpec, material=None):
     extent = max(spec.width_m * 3.0, spec.depth_m * 4.0, spec.camera_view.distance_m * 1.2)
     bpy.ops.mesh.primitive_plane_add(size=1.0, location=(0.0, spec.depth_m / 2.0, -0.02))
     ground = bpy.context.object
     ground.name = "ground_plane"
     ground.dimensions = (float(extent), float(extent), 0.0)
-    ground.data.materials.append(_create_material(bpy, "ground_material", (0.34, 0.35, 0.32, 1.0), roughness=0.96))
+    ground.data.materials.append(
+        material
+        if material is not None
+        else _create_material(bpy, "ground_material", (0.34, 0.35, 0.32, 1.0), roughness=0.96)
+    )
     ground["semantic_label"] = "ground"
     return ground
 
 
-def _create_lighting(bpy, spec: FacadeSceneSpec, *, intensity_scale: float = 1.0):
-    height_m = spec.floor_count * spec.story_height_m
-    if spec.lighting_variant in {"overcast", "soft_front"}:
+def _create_lighting(
+    bpy,
+    spec: FacadeSceneSpec,
+    *,
+    intensity_scale: float = 1.0,
+    daylight_profile: str | None = None,
+    daylight_condition: str | None = None,
+):
+    height_m = spec.total_height_m
+    condition = daylight_condition or spec.daylight_condition or _daylight_condition_for_variant(spec.lighting_variant)
+    profile = daylight_profile or spec.daylight_profile
+    recipe = resolve_daylight_recipe(profile, condition)
+    if recipe["type"] == "AREA":
         bpy.ops.object.light_add(type="AREA", location=(0.0, -spec.depth_m, height_m * 1.4))
         light = bpy.context.object
-        light.name = f"{spec.lighting_variant}_area_light"
-        light.data.energy = (500.0 if spec.lighting_variant == "overcast" else 650.0) * intensity_scale
+        light.name = f"{condition}_area_light"
+        light["facade_light_role"] = "primary"
+        light.data.energy = float(recipe["energy"]) * intensity_scale
         light.data.size = max(spec.width_m, height_m) * 1.5
+        light.rotation_euler = (
+            math.radians(float(recipe["elevation"])),
+            0.0,
+            math.radians(float(recipe["azimuth"])),
+        )
     else:
         bpy.ops.object.light_add(type="SUN", location=(0.0, -spec.depth_m, height_m * 1.8))
         light = bpy.context.object
-        light.name = f"{spec.lighting_variant}_sun_light"
-        light.data.energy = 2.6 * intensity_scale
-        if spec.lighting_variant == "morning_side":
-            light.rotation_euler = (math.radians(52.0), 0.0, math.radians(-35.0))
-        else:
-            light.rotation_euler = (math.radians(58.0), 0.0, math.radians(38.0))
+        light.name = f"{condition}_sun_light"
+        light["facade_light_role"] = "primary"
+        light.data.energy = float(recipe["energy"]) * intensity_scale
+        light.rotation_euler = (
+            math.radians(float(recipe["elevation"])),
+            0.0,
+            math.radians(float(recipe["azimuth"])),
+        )
+    scene = bpy.context.scene
+    scene.view_settings.exposure = float(recipe["exposure"])
+    if scene.world is not None:
+        scene.world.use_nodes = True
+        background = scene.world.node_tree.nodes.get("Background")
+        if background is not None:
+            background.inputs["Strength"].default_value = float(recipe["world"])
+    fill_energy = float(recipe["fill_energy"]) * intensity_scale
+    fill_size = max(spec.width_m, height_m) * float(recipe["fill_size_factor"])
+    bpy.ops.object.light_add(
+        type="AREA",
+        location=(0.0, -max(spec.depth_m * 1.5, 8.0), max(height_m * 0.55, 4.0)),
+    )
+    fill_light = bpy.context.object
+    fill_light.name = f"{condition}_front_fill_light"
+    fill_light["facade_light_role"] = "fill"
+    fill_light.data.energy = fill_energy
+    fill_light.data.size = fill_size
+    # Point the broad fill source toward the facade (+Y from the street side).
+    fill_light.rotation_euler = (math.radians(90.0), 0.0, 0.0)
+    scene["facade_fill_light_enabled"] = True
+    scene["facade_fill_light_name"] = fill_light.name
+    scene["facade_fill_light_type"] = "AREA"
+    scene["facade_fill_light_energy"] = fill_energy
+    scene["facade_fill_light_size_m"] = fill_size
+    scene["facade_fill_light_position_m"] = tuple(float(value) for value in fill_light.location)
+    scene["facade_fill_light_rotation_deg"] = tuple(
+        float(math.degrees(value)) for value in fill_light.rotation_euler
+    )
+    scene["facade_daylight_profile"] = profile
+    scene["facade_daylight_condition"] = condition
+    scene["facade_colour_temperature_k"] = float(recipe["temperature"])
     return light
+
+
+def resolve_daylight_recipe(profile: str, condition: str) -> dict[str, float | str]:
+    if profile not in {"daylight_diverse", "controlled_daylight"}:
+        raise ValueError("daylight profile must be daylight_diverse or controlled_daylight")
+    if profile == "controlled_daylight" and condition not in {"clear", "overcast"}:
+        raise ValueError("controlled_daylight only supports clear and overcast")
+    recipes: dict[str, dict[str, float | str]] = {
+        "clear": {"type": "SUN", "energy": 2.35, "elevation": 50.0, "azimuth": -28.0, "world": 0.72, "exposure": 0.45, "temperature": 5700.0, "fill_energy": 180.0, "fill_size_factor": 1.0},
+        "overcast": {"type": "AREA", "energy": 520.0, "elevation": 70.0, "azimuth": 0.0, "world": 0.92, "exposure": 0.35, "temperature": 6800.0, "fill_energy": 140.0, "fill_size_factor": 1.0},
+        "warm_low_angle": {"type": "SUN", "energy": 2.0, "elevation": 20.0, "azimuth": 38.0, "world": 0.52, "exposure": 0.50, "temperature": 4300.0, "fill_energy": 160.0, "fill_size_factor": 1.0},
+        "backlit": {"type": "SUN", "energy": 2.2, "elevation": 34.0, "azimuth": 172.0, "world": 0.62, "exposure": 0.60, "temperature": 6100.0, "fill_energy": 220.0, "fill_size_factor": 1.0},
+    }
+    try:
+        return dict(recipes[condition])
+    except KeyError as exc:
+        raise ValueError(f"unsupported daylight condition: {condition}") from exc
 
 
 def _create_camera(bpy, spec: FacadeSceneSpec):

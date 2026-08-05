@@ -4,9 +4,15 @@ from typing import Any, Sequence
 
 import numpy as np
 
-from facade_synth.seed_v31.blender_scene import FacadeSceneSpec, Point3D, Window3D
+from facade_synth.seed_v31.blender_scene import FacadeSceneSpec, FloorBoundary3D, Point3D, Window3D
 from facade_synth.seed_v31.blenderproc_facade_mvp import GeneratedSample
-from facade_synth.seed_v31.projection import draw_line_heatmap, draw_polygon_mask, project_points_px
+from facade_synth.seed_v31.projection import (
+    clip_segment_to_image,
+    draw_line_heatmap,
+    draw_polygon_mask,
+    polyline_length,
+    project_points_px,
+)
 from facade_synth.seed_v31.schema import SCHEMA_VERSION, validate_metadata
 
 
@@ -28,7 +34,10 @@ def build_projected_sample(
     facade_mask = draw_polygon_mask(width, height, facade_polygon)
     facade_bbox = _mask_bbox(facade_mask, width=width, height=height, label="facade_mask")
 
-    floorline_polylines = _project_segments(spec.floorline_segments_world, spec=spec, width=width, height=height)
+    floorline_boundaries = _project_floorline_boundaries(spec, width=width, height=height)
+    floorline_polylines = _visible_floorline_polylines(floorline_boundaries)
+    if not floorline_polylines:
+        raise ValueError("at least one visible floorline segment is required")
     roofline_polyline = _project_segment(spec.roofline_segment_world, spec=spec, width=width, height=height)
     groundline_polyline = _project_segment(spec.groundline_segment_world, spec=spec, width=width, height=height)
 
@@ -67,6 +76,7 @@ def build_projected_sample(
         height=height,
         facade_bbox=facade_bbox,
         floorline_polylines=floorline_polylines,
+        floorline_boundaries=floorline_boundaries,
         roofline_polyline=roofline_polyline,
         groundline_polyline=groundline_polyline,
         window_instances=window_instances,
@@ -124,6 +134,77 @@ def _project_segments(
     if not polylines:
         raise ValueError("at least one floorline segment is required")
     return polylines
+
+
+def _project_floorline_boundaries(
+    spec: FacadeSceneSpec,
+    *,
+    width: int,
+    height: int,
+) -> list[dict[str, Any]]:
+    return [
+        _project_floorline_boundary(boundary, spec=spec, width=width, height=height)
+        for boundary in spec.resolved_floor_boundaries
+    ]
+
+
+def _project_floorline_boundary(
+    boundary: FloorBoundary3D,
+    *,
+    spec: FacadeSceneSpec,
+    width: int,
+    height: int,
+) -> dict[str, Any]:
+    projected = project_points_px(
+        np.asarray(boundary.points_world, dtype=np.float64),
+        np.asarray(spec.camera_world_to_camera, dtype=np.float64),
+        spec.camera_intrinsics.as_dict(),
+    )
+    clipped = clip_segment_to_image(
+        tuple(float(value) for value in projected[0]),
+        tuple(float(value) for value in projected[1]),
+        width=width,
+        height=height,
+    )
+    projected_polyline = _rounded_distinct_polyline(clipped, width=width, height=height) if clipped else []
+    full_length = polyline_length(projected_polyline)
+    visible_polylines = [projected_polyline] if full_length >= 1.0 else []
+    visible_length = full_length if visible_polylines else 0.0
+    return {
+        "stable_id": boundary.stable_id,
+        "boundary_3d_world": [[float(value) for value in point] for point in boundary.points_world],
+        "projected_polyline_px": _points_to_json(projected_polyline),
+        "visible_polylines_px": [_points_to_json(polyline) for polyline in visible_polylines],
+        "full_length": round(full_length, 6),
+        "visible_length": round(visible_length, 6),
+        "visibility_ratio": 1.0 if visible_polylines else 0.0,
+        "longest_segment": round(visible_length, 6),
+        "length_unit": "px",
+    }
+
+
+def _rounded_distinct_polyline(
+    segment: tuple[tuple[float, float], tuple[float, float]],
+    *,
+    width: int,
+    height: int,
+) -> list[Point2D]:
+    points = [
+        (
+            min(max(int(round(point[0])), 0), width - 1),
+            min(max(int(round(point[1])), 0), height - 1),
+        )
+        for point in segment
+    ]
+    return points if points[0] != points[1] else []
+
+
+def _visible_floorline_polylines(boundaries: Sequence[dict[str, Any]]) -> list[list[Point2D]]:
+    return [
+        [(int(point[0]), int(point[1])) for point in polyline]
+        for boundary in boundaries
+        for polyline in boundary["visible_polylines_px"]
+    ]
 
 
 def _project_segment(
@@ -304,6 +385,7 @@ def _metadata(
     height: int,
     facade_bbox: list[int],
     floorline_polylines: list[list[Point2D]],
+    floorline_boundaries: list[dict[str, Any]],
     roofline_polyline: list[Point2D],
     groundline_polyline: list[Point2D],
     window_instances: list[dict[str, Any]],
@@ -328,6 +410,20 @@ def _metadata(
             "floor_count_true": spec.floor_count,
             "floor_count_visible": spec.floor_count,
             "story_height_m": spec.story_height_m,
+            "total_height_m": spec.total_height_m,
+            "building_use": spec.building_use,
+            "floor_mode": spec.floor_mode,
+            "floors": [
+                {
+                    "floor_id": floor.floor_id,
+                    "floor_type": floor.floor_type,
+                    "height": floor.floor_height,
+                    "elevation": floor.floor_bottom,
+                    "floor_bottom": floor.floor_bottom,
+                    "floor_top": floor.floor_top,
+                }
+                for floor in spec.resolved_floors
+            ],
             "width_m": spec.width_m,
             "depth_m": spec.depth_m,
             "roof_type": spec.roof_type,
@@ -342,10 +438,13 @@ def _metadata(
         },
         "geometry": {
             "floorline_polylines_px": _points_to_json(floorline_polylines),
+            "floorline_boundaries": floorline_boundaries,
             "roofline_polyline_px": _points_to_json(roofline_polyline),
             "groundline_polyline_px": _points_to_json(groundline_polyline),
         },
         "camera": {
+            "source": spec.camera_recipe.source,
+            "recipe": spec.camera_recipe.to_dict(),
             "intrinsics": spec.camera_intrinsics.as_dict(),
             "extrinsics_cam_to_world": _invert_matrix4(
                 np.asarray(spec.camera_world_to_camera, dtype=np.float64)
@@ -357,6 +456,9 @@ def _metadata(
             "material_variant": spec.material_variant,
             "lighting_variant": spec.lighting_variant,
             "occluder_variant": "none",
+            "daylight_profile": spec.daylight_profile,
+            "daylight_condition": spec.daylight_condition,
+            "camera_source": spec.camera_recipe.source,
         },
     }
 

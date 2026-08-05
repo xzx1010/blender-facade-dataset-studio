@@ -6,6 +6,7 @@ from typing import Literal
 
 import numpy as np
 
+from facade_synth.contracts import CameraRecipe
 from facade_synth.seed_v31.blender_scene import (
     Archetype,
     FacadeSceneSpec,
@@ -22,6 +23,7 @@ StructureVariant = Literal[
     "commercial_curtain_wall",
     "podium_mixed_use",
 ]
+AttachmentDensity = Literal["none", "low", "medium", "high"]
 STRUCTURE_VARIANTS: tuple[StructureVariant, ...] = (
     "residential_recessed",
     "balcony_residential",
@@ -71,6 +73,7 @@ class FacadeStructureSpec:
     windows: tuple[StructuredWindow3D, ...]
     balconies: tuple[BalconyModule3D, ...]
     podium_floor_count: int
+    attachment_density: AttachmentDensity = "none"
 
     @property
     def floor_count(self) -> int:
@@ -91,11 +94,18 @@ def sample_structure_scene_spec(
     view_band: str | None = None,
     lighting_variant: str | None = None,
     material_variant: str | None = None,
+    building_use: str | None = None,
+    attachment_density: AttachmentDensity = "none",
+    camera_recipe: CameraRecipe | None = None,
+    daylight_profile: str = "daylight_diverse",
+    daylight_condition: str | None = None,
 ) -> FacadeStructureSpec:
     rng = random.Random(seed)
     selected = structure_variant if structure_variant is not None else rng.choice(STRUCTURE_VARIANTS)
     if selected not in STRUCTURE_VARIANTS:
         raise ValueError(f"unsupported structure variant: {selected}")
+    if attachment_density not in {"none", "low", "medium", "high"}:
+        raise ValueError(f"unsupported attachment density: {attachment_density}")
 
     base_spec = sample_scene_spec(
         sample_id=sample_id,
@@ -106,8 +116,12 @@ def sample_structure_scene_spec(
         view_band=view_band,
         lighting_variant=lighting_variant,
         material_variant=material_variant,
+        building_use=building_use,
+        camera_recipe=camera_recipe,
+        daylight_profile=daylight_profile,
+        daylight_condition=daylight_condition,
     )
-    podium_floor_count = _podium_floor_count(selected, base_spec.floor_count, rng)
+    podium_floor_count = _podium_floor_count(selected, base_spec.resolved_floors, rng)
     structured_windows = _structured_windows(
         base_spec,
         selected,
@@ -131,6 +145,7 @@ def sample_structure_scene_spec(
         windows=tuple(structured_windows),
         balconies=tuple(_balconies(label_scene_spec, structured_windows, selected, rng)),
         podium_floor_count=podium_floor_count,
+        attachment_density=attachment_density,
     )
 
 
@@ -170,7 +185,14 @@ def _structured_windows(
             continue
 
         opening = source.corners_world
-        glass = _inset_window_corners(opening, x_margin=0.08, z_margin=0.10)
+        opening_depth_m = round(rng.uniform(0.10, 0.28), 3)
+        opening_y = float(np.mean(np.asarray(opening, dtype=np.float64)[:, 1]))
+        glass = _inset_window_corners(
+            opening,
+            x_margin=0.08,
+            z_margin=0.10,
+            y_position=opening_y + opening_depth_m,
+        )
         glass_window = Window3D(
             instance_id=next_id,
             floor_index=source.floor_index,
@@ -184,7 +206,7 @@ def _structured_windows(
                 column_index=source.column_index,
                 opening_corners_world=opening,
                 glass_window=glass_window,
-                opening_depth_m=round(rng.uniform(0.10, 0.28), 3),
+                opening_depth_m=opening_depth_m,
                 frame_thickness_m=round(rng.uniform(0.05, 0.12), 3),
                 sill_depth_m=round(rng.uniform(0.08, 0.22), 3),
                 mullion_count=2 if variant == "commercial_curtain_wall" else rng.randrange(0, 2),
@@ -200,6 +222,7 @@ def _inset_window_corners(
     *,
     x_margin: float,
     z_margin: float,
+    y_position: float | None = None,
 ) -> WindowCorners3D:
     points = np.asarray(corners, dtype=np.float64)
     x0, y0, z0 = np.min(points, axis=0)
@@ -208,11 +231,12 @@ def _inset_window_corners(
     height = max(float(z1 - z0), 1e-6)
     dx = min(width * x_margin, width * 0.35)
     dz = min(height * z_margin, height * 0.35)
+    y = float(y0) if y_position is None else float(y_position)
     return (
-        (float(x0 + dx), float(y0), float(z0 + dz)),
-        (float(x1 - dx), float(y0), float(z0 + dz)),
-        (float(x1 - dx), float(y0), float(z1 - dz)),
-        (float(x0 + dx), float(y0), float(z1 - dz)),
+        (float(x0 + dx), y, float(z0 + dz)),
+        (float(x1 - dx), y, float(z0 + dz)),
+        (float(x1 - dx), y, float(z1 - dz)),
+        (float(x0 + dx), y, float(z1 - dz)),
     )
 
 
@@ -221,9 +245,10 @@ def _floor_regions(spec: FacadeSceneSpec) -> tuple[FloorRegion3D, ...]:
     right_x = spec.width_m / 2.0
     y = -0.02
     regions: list[FloorRegion3D] = []
-    for floor_index in range(spec.floor_count):
-        z0 = spec.story_height_m * floor_index
-        z1 = spec.story_height_m * (floor_index + 1)
+    for floor in spec.resolved_floors:
+        floor_index = floor.floor_id
+        z0 = floor.floor_bottom
+        z1 = floor.floor_top
         regions.append(
             FloorRegion3D(
                 floor_index=floor_index,
@@ -245,7 +270,13 @@ def _balconies(
 
     modules: list[BalconyModule3D] = []
     for window in windows:
-        if window.floor_index == 0 or window.column_index % 2 != 0 or rng.random() > 0.45:
+        floor = next(floor for floor in spec.resolved_floors if floor.floor_id == window.floor_index)
+        if (
+            floor.floor_type != "standard"
+            or window.floor_index == 0
+            or window.column_index % 2 != 0
+            or rng.random() > 0.45
+        ):
             continue
         points = np.asarray(window.opening_corners_world, dtype=np.float64)
         x0, y0, z0 = np.min(points, axis=0)
@@ -263,7 +294,17 @@ def _balconies(
     return modules
 
 
-def _podium_floor_count(variant: StructureVariant, floor_count: int, rng: random.Random) -> int:
+def _podium_floor_count(
+    variant: StructureVariant,
+    floors: tuple,
+    rng: random.Random,
+) -> int:
     if variant != "podium_mixed_use":
         return 0
-    return max(1, min(floor_count - 1, rng.randrange(1, 3)))
+    del rng
+    count = 0
+    for floor in floors:
+        if floor.floor_type not in {"commercial_ground", "transfer"}:
+            break
+        count += 1
+    return max(1, min(len(floors) - 1, count or 1))

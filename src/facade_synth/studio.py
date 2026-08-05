@@ -278,6 +278,10 @@ class StudioService:
             raise ValueError(f"package evidence is unreadable: {exc}") from exc
         if len(records) != job.brief.output_target or qa.get("sample_count") != job.brief.output_target:
             raise ValueError("package QA evidence does not match the confirmed output target")
+        if job.brief.task.value == "floorline_heatmap":
+            gate_summary = qa.get("visibility_gate")
+            if not isinstance(gate_summary, dict) or gate_summary.get("diagnostic_sample_count") != 0:
+                raise ValueError("floorline package QA contains diagnostic samples")
         for record in records:
             for key in ("rgb_path", "annotation_path", "source_metadata_path"):
                 if not (package_dir / str(record.get(key, ""))).exists():
@@ -350,7 +354,14 @@ class StudioService:
 
     @staticmethod
     def _assert_confirmed_brief_integrity(job: GenerationJob) -> None:
-        if job.confirmed_brief_hash is None or job.confirmed_brief_hash != job.brief.brief_hash:
+        accepted_hashes = {job.brief.brief_hash}
+        if job.brief.supports_pre_street_furniture_brief_hash:
+            accepted_hashes.add(job.brief.pre_street_furniture_brief_hash)
+        if job.brief.supports_pre_vegetation_brief_hash:
+            accepted_hashes.add(job.brief.pre_vegetation_brief_hash)
+        if job.brief.supports_legacy_brief_hash:
+            accepted_hashes.add(job.brief.legacy_brief_hash)
+        if job.confirmed_brief_hash is None or job.confirmed_brief_hash not in accepted_hashes:
             raise ValueError("the immutable confirmed Generation Brief has changed")
 
     def _save(self, job: GenerationJob) -> None:
