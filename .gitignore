@@ -213,6 +213,10 @@ tempCodeRunnerFile.py
 # Ruff stuff:
 .ruff_cache/
 
+# Local BlenderProc facade samples and inspection artifacts
+outputs/
+*.inspect.ndjson
+
 # PyPI configuration file
 .pypirc
 
