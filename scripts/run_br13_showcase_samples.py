@@ -221,11 +221,11 @@ def _apply_showcase_lighting(
     *, exposure_ev: float, world_strength: float, fill_light_scale: float
 ) -> None:
     if not -1.0 <= exposure_ev <= 3.0:
-        raise ValueError("exposure_ev must be within -1.0?3.0")
+        raise ValueError("exposure_ev must be within -1.0–3.0")
     if not 0.1 <= world_strength <= 3.0:
-        raise ValueError("world_strength must be within 0.1?3.0")
+        raise ValueError("world_strength must be within 0.1–3.0")
     if not 0.5 <= fill_light_scale <= 3.0:
-        raise ValueError("fill_light_scale must be within 0.5?3.0")
+        raise ValueError("fill_light_scale must be within 0.5–3.0")
 
     import bpy
 
