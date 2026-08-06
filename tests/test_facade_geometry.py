@@ -199,6 +199,30 @@ class FacadeGeometryTests(unittest.TestCase):
                     overlap = min(door_x1, max(xs)) > max(door_x0, min(xs)) and min(door_z1, max(zs)) > max(door_z0, min(zs))
                     self.assertFalse(overlap)
 
+    def test_dense_commercial_ground_floor_reserves_an_entrance_bay(self) -> None:
+        spec = sample_structure_scene_spec(
+            sample_id="facade_000033_frontal",
+            seed=31034,
+            structure_variant="commercial_curtain_wall",
+            building_use="commercial",
+            view_band="frontal",
+        )
+
+        plan = plan_facade_geometry(spec)
+
+        self.assertEqual(
+            tuple(range(1, len(spec.windows) + 1)),
+            tuple(window.instance_id for window in spec.windows),
+        )
+        door = next(part for part in plan.entrance_parts if part.family == "entrance_door")
+        door_x0 = door.location[0] - door.dimensions[0] / 2.0
+        door_x1 = door.location[0] + door.dimensions[0] / 2.0
+        for window in spec.windows:
+            if window.floor_index != 0:
+                continue
+            xs = [point[0] for point in window.opening_corners_world]
+            self.assertFalse(min(door_x1, max(xs)) > max(door_x0, min(xs)))
+
     def test_roof_details_do_not_change_total_height_or_floor_truth(self) -> None:
         spec = sample_structure_scene_spec(
             sample_id="roof_details",

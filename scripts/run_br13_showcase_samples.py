@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from facade_synth.contracts import CameraRecipe, UrbanContextSpec
 from facade_synth.seed_v31.blender_scene_v3 import (
+    _render_object_index_values,
     build_blender_structure_scene,
     render_visible_component_scene_truth,
 )
@@ -89,17 +90,27 @@ def _arguments() -> argparse.Namespace:
     parser.add_argument("--exposure-ev", type=float, default=1.0)
     parser.add_argument("--world-strength", type=float, default=1.18)
     parser.add_argument("--fill-light-scale", type=float, default=1.5)
+    parser.add_argument(
+        "--view-band",
+        choices=("frontal", "light_medium_oblique", "strong_oblique"),
+        default="frontal",
+    )
     return parser.parse_args(_forwarded_args())
 
 
-def _camera_recipe() -> CameraRecipe:
+def _camera_recipe(view_band: str = "frontal") -> CameraRecipe:
+    view_angle = {
+        "frontal": 2.0,
+        "light_medium_oblique": 18.0,
+        "strong_oblique": 28.0,
+    }[view_band]
     return CameraRecipe(
         source="vehicle_mounted",
         vehicle_height=1.8,
         focal_length=42.0,
         pitch=-2.0,
         distance=30.0,
-        view_angle=2.0,
+        view_angle=view_angle,
     )
 
 
@@ -156,15 +167,65 @@ def _write_previews(root: Path, sample) -> None:
     heatmap.save(preview / "facade_000000_floorline_heatmap_rgb.png")
 
 
+def _visible_street_objects() -> dict[str, int]:
+    """Measure object pixels in the final camera, independent of facade overlap."""
+
+    import bpy
+
+    vehicle_ids = sorted(
+        {
+            str(object_.get("vehicle_id"))
+            for object_ in bpy.context.scene.objects
+            if object_.get("vehicle_id")
+        }
+    )
+    tree_ids = sorted(
+        {
+            str(object_.get("vegetation_id"))
+            for object_ in bpy.context.scene.objects
+            if object_.get("vegetation_id") and object_.get("species_type") == "tree"
+        }
+    )
+    visible_ids = vehicle_ids + tree_ids
+    index_by_id = {object_id: index for index, object_id in enumerate(visible_ids, start=1)}
+
+    def pass_index(object_) -> int:
+        vehicle_id = str(object_.get("vehicle_id", ""))
+        if vehicle_id:
+            return index_by_id.get(vehicle_id, 0)
+        if object_.get("species_type") == "tree":
+            return index_by_id.get(str(object_.get("vegetation_id", "")), 0)
+        return 0
+
+    instance_mask = _render_object_index_values(
+        bpy,
+        width=int(bpy.context.scene.render.resolution_x),
+        height=int(bpy.context.scene.render.resolution_y),
+        pass_index_for_object=pass_index,
+    )
+    vehicle_pixels = int(sum(np.count_nonzero(instance_mask == index_by_id[item]) for item in vehicle_ids))
+    tree_pixels = int(sum(np.count_nonzero(instance_mask == index_by_id[item]) for item in tree_ids))
+    return {
+        "visible_vehicle_count": sum(
+            int(np.count_nonzero(instance_mask == index_by_id[item]) > 0) for item in vehicle_ids
+        ),
+        "visible_vehicle_pixel_count": vehicle_pixels,
+        "visible_tree_count": sum(
+            int(np.count_nonzero(instance_mask == index_by_id[item]) > 0) for item in tree_ids
+        ),
+        "visible_tree_pixel_count": tree_pixels,
+    }
+
+
 def _apply_showcase_lighting(
     *, exposure_ev: float, world_strength: float, fill_light_scale: float
 ) -> None:
     if not -1.0 <= exposure_ev <= 3.0:
-        raise ValueError("exposure_ev must be within -1.0–3.0")
+        raise ValueError("exposure_ev must be within -1.0?3.0")
     if not 0.1 <= world_strength <= 3.0:
-        raise ValueError("world_strength must be within 0.1–3.0")
+        raise ValueError("world_strength must be within 0.1?3.0")
     if not 0.5 <= fill_light_scale <= 3.0:
-        raise ValueError("fill_light_scale must be within 0.5–3.0")
+        raise ValueError("fill_light_scale must be within 0.5?3.0")
 
     import bpy
 
@@ -196,7 +257,7 @@ def _apply_showcase_lighting(
 def main() -> int:
     args = _arguments()
     recipe = RECIPES[args.building_use]
-    camera_recipe = _camera_recipe()
+    camera_recipe = _camera_recipe(args.view_band)
     context = _urban_context(args.building_use, recipe, args.seed)
     spec = sample_structure_scene_spec(
         sample_id="facade_000000",
@@ -205,7 +266,7 @@ def main() -> int:
         height_px=args.height,
         structure_variant=recipe["structure_variant"],
         building_use=args.building_use,
-        view_band="frontal",
+        view_band=args.view_band,
         lighting_variant="overcast",
         material_variant=recipe["material_variant"],
         attachment_density=recipe["attachment_density"],
@@ -288,6 +349,7 @@ def main() -> int:
         occlusion_scenario_level=recipe["occlusion_scenario_level"],
         occlusion_scenario_attempt_index=0,
     )
+    visible_street_objects = _visible_street_objects()
     rgb = _render_rgb_after_scene_truth(width=args.width, height=args.height)
     sample = build_projected_structure_sample(
         spec,
@@ -310,6 +372,7 @@ def main() -> int:
         "resolution": [args.width, args.height],
         "render_samples": args.render_samples,
         "seed": args.seed,
+        "view_band": args.view_band,
         "camera_recipe": camera_recipe.to_dict(),
         "daylight_profile": "controlled_daylight",
         "daylight_condition": "overcast",
@@ -323,8 +386,10 @@ def main() -> int:
         "occlusion_scenario": truth.occlusion_scenario,
         "vehicle_count": len(vehicles.vehicles),
         "vegetation_count": len(vegetation.instances),
+        "tree_count": sum(item.species_type == "tree" for item in vegetation.instances),
         "street_object_count": len(furniture.instances),
         "projection_fallback_count": 0,
+        **visible_street_objects,
     }
     (root / "run_summary.json").write_text(
         json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8"
