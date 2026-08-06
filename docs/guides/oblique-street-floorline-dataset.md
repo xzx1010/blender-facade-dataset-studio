@@ -31,7 +31,7 @@ metadata，以及实际可见的车辆和树木。脚本只接受通过硬性校
 在 PowerShell 中执行：
 
 ```powershell
-git clone https://github.com/xzx1010/blender-facade-synthesis.git
+git clone https://github.com/xzx1010/blender-facade-dataset-studio.git
 Set-Location blender-facade-synthesis
 py -3.11 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install --upgrade pip
