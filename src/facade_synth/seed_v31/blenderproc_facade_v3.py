@@ -585,7 +585,7 @@ def _generate_dataset_v3_with_evidence(
     if render_samples < 1:
         raise ValueError("render_samples must be positive")
     if not 0.1 <= lighting_intensity_scale <= 4.0:
-        raise ValueError("lighting_intensity_scale must be within 0.1–4.0")
+        raise ValueError("lighting_intensity_scale must be within 0.1?4.0")
 
     if geometry_profile not in {"legacy_v3", "detailed_v1"}:
         raise ValueError("geometry_profile must be legacy_v3 or detailed_v1")
@@ -695,7 +695,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--structure-variants")
     parser.add_argument("--render-samples", type=int, default=64)
     parser.add_argument("--force-fallback", action="store_true")
-    parser.add_argument("--view-band", choices=("frontal", "light_medium_oblique", "strong_oblique"))
+    parser.add_argument(
+        "--view-band",
+        choices=(
+            "frontal",
+            "light_medium_oblique",
+            "strong_oblique",
+            "high_oblique_overhead",
+        ),
+    )
     parser.add_argument("--lighting-variant", choices=("overcast", "morning_side", "late_afternoon", "soft_front"))
     parser.add_argument("--material-variant", choices=("concrete_light", "brick_warm", "stucco_cool", "painted_panel"))
     parser.add_argument("--building-use", choices=("residential", "office", "commercial", "mixed_use"))

@@ -33,6 +33,8 @@ class JobState(StrEnum):
 
 BUILDING_USES = ("residential", "office", "commercial", "mixed_use")
 VIEW_BANDS = ("frontal", "light_medium_oblique", "strong_oblique")
+EXTENDED_FLOOR_COUNT_VIEW_BANDS = VIEW_BANDS + ("high_oblique_overhead",)
+VIEW_SAMPLING_MODES = ("complete_recipe_family", "independent_samples")
 DAYLIGHT_CONDITIONS = ("clear", "overcast", "warm_low_angle", "backlit")
 CONTROLLED_DAYLIGHT_CONDITIONS = ("clear", "overcast")
 OCCLUSION_BANDS = ("clear", "light_0_15", "moderate_15_30")
@@ -521,6 +523,7 @@ class GenerationBrief:
     seed: int = 0
     view_family: tuple[str, ...] = VIEW_BANDS
     view_distribution: Mapping[str, float] = field(default_factory=dict)
+    view_sampling_mode: str = "complete_recipe_family"
     daylight_profile: str = "daylight_diverse"
     daylight_distribution: Mapping[str, float] = field(default_factory=dict)
     lighting_intensity_range: Mapping[str, float] = field(default_factory=lambda: {"min": 0.8, "max": 1.2})
@@ -533,6 +536,7 @@ class GenerationBrief:
     task_visibility_gate: TaskVisibilityGate = field(default_factory=TaskVisibilityGate)
     urban_context: UrbanContextSpec = field(default_factory=UrbanContextSpec)
     camera_recipe: CameraRecipe = field(default_factory=CameraRecipe)
+    view_camera_recipes: Mapping[str, CameraRecipe] = field(default_factory=dict)
     procedural_asset_version: str = "legacy_seed_v31"
 
     def __post_init__(self) -> None:
@@ -558,14 +562,34 @@ class GenerationBrief:
             require_all_keys=False,
         )
         object.__setattr__(self, "building_use_distribution", MappingProxyType(building_use_distribution))
-        if tuple(self.view_family) != VIEW_BANDS:
-            raise ValueError("view_family must be the complete first-release view_family")
-        if self.output_target % len(VIEW_BANDS) != 0:
-            raise ValueError("output_target must be divisible by the complete view_family")
-        view_distribution = dict(self.view_distribution) or _equal_distribution(VIEW_BANDS)
-        _validate_distribution(view_distribution, VIEW_BANDS, "view_distribution")
-        if view_distribution != _equal_distribution(VIEW_BANDS):
-            raise ValueError("view_distribution must represent every view in each Building Recipe")
+        if self.view_sampling_mode not in VIEW_SAMPLING_MODES:
+            raise ValueError(
+                f"view_sampling_mode must be one of: {', '.join(VIEW_SAMPLING_MODES)}"
+            )
+        if self.view_sampling_mode == "complete_recipe_family":
+            if tuple(self.view_family) != VIEW_BANDS:
+                raise ValueError("view_family must be the complete first-release view_family")
+            if self.output_target % len(VIEW_BANDS) != 0:
+                raise ValueError("output_target must be divisible by the complete view_family")
+            view_distribution = dict(self.view_distribution) or _equal_distribution(VIEW_BANDS)
+            _validate_distribution(view_distribution, VIEW_BANDS, "view_distribution")
+            if view_distribution != _equal_distribution(VIEW_BANDS):
+                raise ValueError("view_distribution must represent every view in each Building Recipe")
+        else:
+            if self.task is not TaskKind.VISIBLE_FLOOR_COUNT:
+                raise ValueError(
+                    "independent_samples view sampling is only supported for visible_floor_count"
+                )
+            if tuple(self.view_family) != EXTENDED_FLOOR_COUNT_VIEW_BANDS:
+                raise ValueError(
+                    "independent floor-count sampling requires the versioned extended view family"
+                )
+            view_distribution = dict(self.view_distribution)
+            _validate_distribution(
+                view_distribution,
+                EXTENDED_FLOOR_COUNT_VIEW_BANDS,
+                "view_distribution",
+            )
         object.__setattr__(self, "view_distribution", MappingProxyType(view_distribution))
         if self.daylight_profile not in {"daylight_diverse", "controlled_daylight"}:
             raise ValueError("daylight_profile must be daylight_diverse or controlled_daylight")
@@ -589,7 +613,7 @@ class GenerationBrief:
             or not math.isfinite(float(maximum))
             or not 0.1 <= float(minimum) <= float(maximum) <= 4.0
         ):
-            raise ValueError("lighting_intensity_range must be finite and within 0.1–4.0")
+            raise ValueError("lighting_intensity_range must be finite and within 0.1?4.0")
         object.__setattr__(
             self,
             "lighting_intensity_range",
@@ -629,6 +653,21 @@ class GenerationBrief:
                     "GenerationBrief.occlusion_distribution"
                 )
         camera_recipe = _coerce_camera_recipe(self.camera_recipe)
+        if not isinstance(self.view_camera_recipes, Mapping):
+            raise ValueError("view_camera_recipes must be an object")
+        view_camera_recipes = {
+            str(view_band): _coerce_camera_recipe(recipe)
+            for view_band, recipe in self.view_camera_recipes.items()
+        }
+        if self.view_sampling_mode == "independent_samples":
+            if set(view_camera_recipes) != set(self.view_family):
+                raise ValueError(
+                    "independent_samples requires exactly one camera recipe per view_family entry"
+                )
+        elif view_camera_recipes and set(view_camera_recipes) != set(self.view_family):
+            raise ValueError(
+                "view_camera_recipes must define exactly one recipe per view_family entry"
+            )
         if (
             urban_context.camera_source != "unspecified"
             and camera_recipe.source != "unspecified"
@@ -663,6 +702,11 @@ class GenerationBrief:
         )
         object.__setattr__(self, "urban_context", urban_context)
         object.__setattr__(self, "camera_recipe", camera_recipe)
+        object.__setattr__(
+            self,
+            "view_camera_recipes",
+            MappingProxyType(view_camera_recipes),
+        )
         if not isinstance(self.procedural_asset_version, str) or not _ASSET_VERSION_PATTERN.fullmatch(
             self.procedural_asset_version
         ):
@@ -691,6 +735,8 @@ class GenerationBrief:
         """Hash used by confirmed BR-01..BR-11 briefs before vegetation_density existed."""
 
         payload = self.to_dict()
+        payload.pop("view_sampling_mode", None)
+        payload.pop("view_camera_recipes", None)
         urban_context = dict(payload["urban_context"])
         urban_context.pop("vegetation_density", None)
         urban_context.pop("street_furniture_density", None)
@@ -713,6 +759,8 @@ class GenerationBrief:
             and not self.urban_context.building_distribution
             and self.urban_context.street_width is None
             and self.camera_recipe == CameraRecipe()
+            and self.view_sampling_mode == "complete_recipe_family"
+            and not self.view_camera_recipes
             and self.procedural_asset_version == "legacy_seed_v31"
             and self.task_visibility_gate == TaskVisibilityGate()
         )
@@ -720,7 +768,9 @@ class GenerationBrief:
     @property
     def supports_pre_vegetation_brief_hash(self) -> bool:
         return (
-            self.urban_context.vegetation_density == 0.0
+            self.view_sampling_mode == "complete_recipe_family"
+            and not self.view_camera_recipes
+            and self.urban_context.vegetation_density == 0.0
             and self.supports_pre_street_furniture_brief_hash
         )
 
@@ -729,6 +779,8 @@ class GenerationBrief:
         """Hash used by confirmed BR-12 briefs before BR-13 context fields existed."""
 
         payload = self.to_dict()
+        payload.pop("view_sampling_mode", None)
+        payload.pop("view_camera_recipes", None)
         urban_context = dict(payload["urban_context"])
         urban_context.pop("street_furniture_density", None)
         urban_context.pop("occlusion_scenario_distribution", None)
@@ -739,7 +791,9 @@ class GenerationBrief:
     @property
     def supports_pre_street_furniture_brief_hash(self) -> bool:
         return (
-            self.urban_context.street_furniture_density == 0.0
+            self.view_sampling_mode == "complete_recipe_family"
+            and not self.view_camera_recipes
+            and self.urban_context.street_furniture_density == 0.0
             and not self.urban_context.occlusion_scenario_distribution
         )
 
@@ -754,6 +808,7 @@ class GenerationBrief:
             "seed": self.seed,
             "view_family": list(self.view_family),
             "view_distribution": dict(self.view_distribution),
+            "view_sampling_mode": self.view_sampling_mode,
             "daylight_profile": self.daylight_profile,
             "daylight_distribution": dict(self.daylight_distribution),
             "lighting_intensity_range": dict(self.lighting_intensity_range),
@@ -766,6 +821,10 @@ class GenerationBrief:
             "task_visibility_gate": self.task_visibility_gate.to_dict(),
             "urban_context": self.urban_context.to_dict(),
             "camera_recipe": self.camera_recipe.to_dict(),
+            "view_camera_recipes": {
+                view_band: recipe.to_dict()
+                for view_band, recipe in self.view_camera_recipes.items()
+            },
             "procedural_asset_version": self.procedural_asset_version,
         }
 
@@ -776,6 +835,8 @@ class GenerationBrief:
             "camera_recipe",
             "procedural_asset_version",
             "task_visibility_gate",
+            "view_sampling_mode",
+            "view_camera_recipes",
         ):
             value.pop(key)
         return value
@@ -789,12 +850,23 @@ class GenerationBrief:
         data["asset_fingerprints"] = tuple(data.get("asset_fingerprints", ()))
         data["urban_context"] = UrbanContextSpec.from_dict(data.get("urban_context", {}))
         data["camera_recipe"] = CameraRecipe.from_dict(data.get("camera_recipe", {}))
+        data["view_camera_recipes"] = {
+            str(view_band): CameraRecipe.from_dict(recipe)
+            for view_band, recipe in data.get("view_camera_recipes", {}).items()
+        }
         data["task_visibility_gate"] = TaskVisibilityGate.from_dict(
             data.get("task_visibility_gate", {})
         )
         if "task_visibility_threshold" not in data and "visibility_threshold" in data:
             data["task_visibility_threshold"] = data.pop("visibility_threshold")
         return cls(**data)
+
+    def camera_recipe_for_view(self, view_band: str) -> CameraRecipe:
+        """Return the immutable camera recipe confirmed for one planned view."""
+
+        if view_band not in self.view_family:
+            raise ValueError(f"view_band is not part of this GenerationBrief: {view_band}")
+        return self.view_camera_recipes.get(view_band, self.camera_recipe)
 
 
 @dataclass

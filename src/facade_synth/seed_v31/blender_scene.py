@@ -267,7 +267,11 @@ def sample_scene_spec(
         distance_m,
         azimuth_deg,
         elevation_deg,
-        camera_height_m if camera_source != "unspecified" else None,
+        (
+            camera_height_m
+            if camera_source != "unspecified" or resolved_camera_recipe.height is not None
+            else None
+        ),
     )
     camera_target_height = (
         height_m * 0.48 + math.tan(math.radians(float(resolved_camera_recipe.pitch))) * distance_m
@@ -341,6 +345,8 @@ def _camera_angles(rng: random.Random, view_band: str | None) -> tuple[float, fl
         return rng.choice((-1.0, 1.0)) * rng.uniform(10.0, 24.0), rng.uniform(6.0, 14.0)
     if view_band == "strong_oblique":
         return rng.choice((-1.0, 1.0)) * rng.uniform(24.0, 32.0), rng.uniform(7.0, 16.0)
+    if view_band == "high_oblique_overhead":
+        return rng.choice((-1.0, 1.0)) * rng.uniform(8.0, 22.0), rng.uniform(30.0, 42.0)
     raise ValueError(f"unsupported view_band: {view_band}")
 
 

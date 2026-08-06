@@ -7,16 +7,26 @@ from dataclasses import asdict
 from pathlib import Path
 from unittest.mock import patch
 
-from facade_synth.contracts import GenerationBrief, GenerationJob, TaskKind
+from facade_synth.contracts import (
+    EXTENDED_FLOOR_COUNT_VIEW_BANDS,
+    CameraRecipe,
+    GenerationBrief,
+    GenerationJob,
+    TaskKind,
+)
 from facade_synth.packages import (
     BlenderProcRenderer,
     RuntimeGateError,
+    _validate_manifest_contract,
     _cancel_requested_at_sample_boundary,
     fingerprint_local_asset,
     plan_samples,
     validate_local_assets,
+    write_contact_sheet,
 )
 from facade_synth.seed_v31.validate_dataset import DatasetValidationError
+from facade_synth.seed_v31.facade_geometry import plan_facade_geometry
+from facade_synth.seed_v31.structure_scene import sample_structure_scene_spec
 
 
 class PackageContractTests(unittest.TestCase):
@@ -49,6 +59,152 @@ class PackageContractTests(unittest.TestCase):
                 render_height=64,
                 view_family=("frontal",),
             )
+
+    def test_independent_floor_count_plan_honours_configured_view_distribution(self) -> None:
+        camera_recipes = {
+            "frontal": CameraRecipe(height=1.8, focal_length=42.0, distance=30.0),
+            "light_medium_oblique": CameraRecipe(height=1.8, focal_length=42.0, distance=34.0),
+            "strong_oblique": CameraRecipe(height=2.0, focal_length=42.0, distance=38.0),
+            "high_oblique_overhead": CameraRecipe(focal_length=42.0, distance=52.0),
+        }
+        brief = GenerationBrief(
+            task=TaskKind.VISIBLE_FLOOR_COUNT,
+            output_target=20,
+            split_ratio={"train": 0.7, "validation": 0.15, "test": 0.15},
+            building_use_distribution={
+                "residential": 0.25,
+                "office": 0.25,
+                "commercial": 0.25,
+                "mixed_use": 0.25,
+            },
+            render_width=64,
+            render_height=64,
+            view_family=EXTENDED_FLOOR_COUNT_VIEW_BANDS,
+            view_distribution={
+                "frontal": 0.2,
+                "light_medium_oblique": 0.3,
+                "strong_oblique": 0.4,
+                "high_oblique_overhead": 0.1,
+            },
+            view_sampling_mode="independent_samples",
+            view_camera_recipes=camera_recipes,
+            occlusion_distribution={
+                "clear": 0.70,
+                "light_0_15": 0.30,
+                "moderate_15_30": 0.0,
+            },
+        )
+
+        plan = plan_samples(brief)
+
+        self.assertEqual(20, len(plan))
+        self.assertEqual(20, len({sample.recipe_id for sample in plan}))
+        self.assertEqual(
+            {
+                "frontal": 4,
+                "light_medium_oblique": 6,
+                "strong_oblique": 8,
+                "high_oblique_overhead": 2,
+            },
+            {
+                view_band: sum(sample.view_band == view_band for sample in plan)
+                for view_band in EXTENDED_FLOOR_COUNT_VIEW_BANDS
+            },
+        )
+        self.assertEqual(
+            {"train": 14, "validation": 3, "test": 3},
+            {
+                split: sum(sample.split == split for sample in plan)
+                for split in ("train", "validation", "test")
+            },
+        )
+        self.assertTrue(
+            all(
+                sample.occlusion_band == "clear"
+                for sample in plan
+                if sample.view_band == "high_oblique_overhead"
+            )
+        )
+        self.assertEqual(6, sum(sample.occlusion_band == "light_0_15" for sample in plan))
+
+    def test_confirmed_floor_count_plan_has_valid_facade_geometry_for_every_sample(self) -> None:
+        brief = _independent_floor_count_brief(seed=31001)
+
+        for planned in plan_samples(brief):
+            with self.subTest(sample_id=planned.sample_id, seed=planned.seed):
+                spec = sample_structure_scene_spec(
+                    sample_id=planned.sample_id,
+                    seed=planned.seed,
+                    structure_variant=planned.structure_variant,
+                    building_use=planned.building_use,
+                    view_band=planned.view_band,
+                    width_px=brief.render_width,
+                    height_px=brief.render_height,
+                    camera_recipe=brief.camera_recipe_for_view(planned.view_band),
+                    daylight_profile=brief.daylight_profile,
+                    daylight_condition=planned.daylight_condition,
+                )
+                plan_facade_geometry(spec)
+
+    def test_independent_view_sampling_is_restricted_to_visible_floor_count(self) -> None:
+        with self.assertRaisesRegex(ValueError, "only supported for visible_floor_count"):
+            GenerationBrief(
+                task=TaskKind.BUILDING_USE,
+                output_target=4,
+                split_ratio={"train": 1.0, "validation": 0.0, "test": 0.0},
+                building_use_distribution={"residential": 1.0},
+                render_width=64,
+                render_height=64,
+                view_family=EXTENDED_FLOOR_COUNT_VIEW_BANDS,
+                view_distribution={view: 0.25 for view in EXTENDED_FLOOR_COUNT_VIEW_BANDS},
+                view_sampling_mode="independent_samples",
+                view_camera_recipes={
+                    view: CameraRecipe() for view in EXTENDED_FLOOR_COUNT_VIEW_BANDS
+                },
+            )
+
+    def test_manifest_1_8_does_not_require_urban_block_evidence(self) -> None:
+        brief = _independent_floor_count_brief()
+        record = {
+            "manifest_schema_version": "1.8",
+            "view_sampling_mode": brief.view_sampling_mode,
+            "view_distribution": dict(brief.view_distribution),
+            "urban_context": brief.urban_context.to_dict(),
+            "camera_recipe": brief.camera_recipe_for_view("frontal").to_dict(),
+            "view_band": "frontal",
+            "occlusion_band": "clear",
+            "occlusion_contract": {
+                "profile": brief.occlusion_profile,
+                "distribution": dict(brief.occlusion_distribution),
+                "planned_band": "clear",
+            },
+            "procedural_asset_version": brief.procedural_asset_version,
+        }
+
+        _validate_manifest_contract(record, brief)
+
+    def test_contact_sheet_contains_every_record(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            package_dir = Path(temp_dir)
+            rgb_path = package_dir / "sample.png"
+            from PIL import Image
+
+            Image.new("RGB", (16, 12), "white").save(rgb_path)
+            records = [
+                {
+                    "sample_id": f"sample-{index:03d}",
+                    "visible_floor_count": 8,
+                    "view_band": "frontal",
+                    "split": "train",
+                    "rgb_path": rgb_path.name,
+                }
+                for index in range(7)
+            ]
+
+            output = write_contact_sheet(package_dir, records)
+
+            with Image.open(output) as contact_sheet:
+                self.assertEqual((4 * 192, 2 * 184), contact_sheet.size)
 
     def test_changed_confirmed_asset_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -161,6 +317,42 @@ def _brief(
         render_height=64,
         asset_paths=asset_paths,
         asset_fingerprints=asset_fingerprints,
+    )
+
+
+def _independent_floor_count_brief(*, seed: int = 2026) -> GenerationBrief:
+    return GenerationBrief(
+        task=TaskKind.VISIBLE_FLOOR_COUNT,
+        output_target=12,
+        split_ratio={"train": 0.7, "validation": 0.15, "test": 0.15},
+        building_use_distribution={
+            "residential": 0.25,
+            "office": 0.25,
+            "commercial": 0.25,
+            "mixed_use": 0.25,
+        },
+        render_width=64,
+        render_height=64,
+        seed=seed,
+        view_family=EXTENDED_FLOOR_COUNT_VIEW_BANDS,
+        view_distribution={
+            "frontal": 0.25,
+            "light_medium_oblique": 0.25,
+            "strong_oblique": 0.25,
+            "high_oblique_overhead": 0.25,
+        },
+        view_sampling_mode="independent_samples",
+        view_camera_recipes={
+            "frontal": CameraRecipe(height=1.8, focal_length=42.0, distance=30.0),
+            "light_medium_oblique": CameraRecipe(height=1.8, focal_length=42.0, distance=34.0),
+            "strong_oblique": CameraRecipe(height=2.0, focal_length=42.0, distance=38.0),
+            "high_oblique_overhead": CameraRecipe(focal_length=42.0, distance=52.0),
+        },
+        occlusion_distribution={
+            "clear": 0.70,
+            "light_0_15": 0.30,
+            "moderate_15_30": 0.0,
+        },
     )
 
 

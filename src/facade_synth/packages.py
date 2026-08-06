@@ -58,9 +58,22 @@ class BlenderProcRenderer:
 
     identity = "blenderproc/v3.1-local-seed"
 
-    def __init__(self, runtime: BlenderProcRuntime | None = None, *, render_samples: int = 16) -> None:
+    def __init__(
+        self,
+        runtime: BlenderProcRuntime | None = None,
+        *,
+        render_samples: int = 16,
+        vegetation_max_attempts: int = 12,
+        occlusion_scenario_max_attempts: int = 12,
+    ) -> None:
+        if not 1 <= vegetation_max_attempts <= 100:
+            raise ValueError("vegetation_max_attempts must be between 1 and 100")
+        if not 1 <= occlusion_scenario_max_attempts <= 100:
+            raise ValueError("occlusion_scenario_max_attempts must be between 1 and 100")
         self.runtime = runtime or BlenderProcRuntime()
         self.render_samples = render_samples
+        self.vegetation_max_attempts = vegetation_max_attempts
+        self.occlusion_scenario_max_attempts = occlusion_scenario_max_attempts
 
     def render(
         self,
@@ -84,7 +97,12 @@ class BlenderProcRenderer:
         package_dir.mkdir(parents=True, exist_ok=True)
         plan = plan_samples(job.brief)
         records: list[dict[str, Any]] = []
-        for sample in plan:
+        for sample_index, sample in enumerate(plan, start=1):
+            print(
+                f"[facade-synth] sample {sample_index}/{len(plan)} "
+                f"{sample.sample_id} view={sample.view_band}",
+                flush=True,
+            )
             if _cancel_requested_at_sample_boundary(job, cancellation_requested):
                 raise RenderCancelled("job cancelled at a Facade Sample boundary")
             validate_local_assets(job.brief)
@@ -126,6 +144,11 @@ class BlenderProcRenderer:
                             _quarantine_invalid_resume_sample(sample_root, package_dir)
                             continue
                         records.append(cached_record)
+                        print(
+                            f"[facade-synth] reused validated sample "
+                            f"{sample_index}/{len(plan)} {sample.sample_id}",
+                            flush=True,
+                        )
                         continue
                 else:
                     _quarantine_invalid_resume_sample(sample_root, package_dir)
@@ -167,11 +190,21 @@ class BlenderProcRenderer:
                     "--render-samples",
                     str(self.render_samples),
                 ]
-            arguments.extend(("--camera-recipe-json", json.dumps(job.brief.camera_recipe.to_dict(), sort_keys=True)))
+            sample_camera_recipe = job.brief.camera_recipe_for_view(sample.view_band)
+            arguments.extend(("--camera-recipe-json", json.dumps(sample_camera_recipe.to_dict(), sort_keys=True)))
             arguments.extend(("--urban-context-json", json.dumps(job.brief.urban_context.to_dict(), sort_keys=True)))
             if use_combined_occlusion:
                 arguments.extend(
                     ("--occlusion-scenario-level", sample.occlusion_scenario_level)
+                )
+                arguments.extend(
+                    ("--vegetation-max-attempts", str(self.vegetation_max_attempts))
+                )
+                arguments.extend(
+                    (
+                        "--occlusion-scenario-max-attempts",
+                        str(self.occlusion_scenario_max_attempts),
+                    )
                 )
             elif use_vehicle_occlusion:
                 vehicle_target = _vehicle_target_for_planned_band(sample.occlusion_band)
@@ -215,6 +248,11 @@ class BlenderProcRenderer:
                 encoding="utf-8",
             )
             records.append(record)
+            print(
+                f"[facade-synth] validated sample "
+                f"{sample_index}/{len(plan)} {sample.sample_id}",
+                flush=True,
+            )
 
         validate_task_records(records, brief=job.brief, package_dir=package_dir)
         manifest_path = package_dir / "manifest.jsonl"
@@ -245,6 +283,9 @@ def _cancel_requested_at_sample_boundary(
 
 def plan_samples(brief: GenerationBrief) -> list[PlannedSample]:
     """Allocate recipes first, then render every requested view in the same split."""
+
+    if brief.view_sampling_mode == "independent_samples":
+        return _plan_independent_samples(brief)
 
     recipe_count = brief.output_target // len(brief.view_family)
     uses = _balanced_labels(brief.building_use_distribution, recipe_count, brief.seed)
@@ -305,6 +346,113 @@ def plan_samples(brief: GenerationBrief) -> list[PlannedSample]:
     return plan
 
 
+def _plan_independent_samples(brief: GenerationBrief) -> list[PlannedSample]:
+    """Allocate one immutable Building Recipe per independently sampled view."""
+
+    sample_count = brief.output_target
+    uses = _balanced_labels(brief.building_use_distribution, sample_count, brief.seed)
+    splits = _balanced_labels(brief.split_ratio, sample_count, brief.seed + 1)
+    views = _balanced_labels(brief.view_distribution, sample_count, brief.seed + 2)
+    daylight_conditions = _balanced_labels(
+        brief.daylight_distribution, sample_count, brief.seed + 3
+    )
+    if brief.urban_context.occlusion_scenario_distribution:
+        scenario_levels: list[str | None] = list(
+            _balanced_labels(
+                brief.urban_context.occlusion_scenario_distribution,
+                sample_count,
+                brief.seed + 4,
+            )
+        )
+        occlusion_bands = [
+            {
+                "Level0": "clear",
+                "Level1": "light_0_15",
+                "Level2": "moderate_15_30",
+                "Level3": "moderate_15_30",
+            }[str(level)]
+            for level in scenario_levels
+        ]
+    else:
+        scenario_levels = [None] * sample_count
+        occlusion_bands = _balanced_labels(
+            brief.occlusion_distribution, sample_count, brief.seed + 4
+        )
+    _reserve_clear_occlusion_for_overhead_views(views, occlusion_bands)
+
+    plan: list[PlannedSample] = []
+    for sample_index, (
+        building_use,
+        split,
+        view_band,
+        daylight_condition,
+        occlusion_band,
+        scenario_level,
+    ) in enumerate(
+        zip(
+            uses,
+            splits,
+            views,
+            daylight_conditions,
+            occlusion_bands,
+            scenario_levels,
+            strict=True,
+        )
+    ):
+        recipe_seed = brief.seed + sample_index
+        intensity_rng = random.Random(recipe_seed ^ 0x5A17)
+        lighting_intensity_scale = round(
+            intensity_rng.uniform(
+                float(brief.lighting_intensity_range["min"]),
+                float(brief.lighting_intensity_range["max"]),
+            ),
+            6,
+        )
+        plan.append(
+            PlannedSample(
+                sample_id=f"facade_{sample_index:06d}_{view_band}",
+                recipe_id=f"recipe_{recipe_seed}",
+                seed=recipe_seed,
+                split=split,
+                building_use=building_use,
+                structure_variant=_structure_variant(building_use, sample_index),
+                view_band=view_band,
+                daylight_condition=daylight_condition,
+                lighting_intensity_scale=lighting_intensity_scale,
+                occlusion_band=occlusion_band,
+                occlusion_scenario_level=scenario_level,
+            )
+        )
+    return plan
+
+
+def _reserve_clear_occlusion_for_overhead_views(
+    views: Sequence[str], occlusion_bands: list[str]
+) -> None:
+    """Keep elevated floor-count views clear while preserving overall band counts."""
+
+    for overhead_index, view_band in enumerate(views):
+        if view_band != "high_oblique_overhead" or occlusion_bands[overhead_index] == "clear":
+            continue
+        swap_index = next(
+            (
+                index
+                for index, candidate_view in enumerate(views)
+                if candidate_view != "high_oblique_overhead"
+                and occlusion_bands[index] == "clear"
+            ),
+            None,
+        )
+        if swap_index is None:
+            raise ValueError(
+                "view and occlusion distributions cannot reserve clear overhead samples"
+            )
+        occlusion_bands[overhead_index], occlusion_bands[swap_index] = (
+            occlusion_bands[swap_index],
+            occlusion_bands[overhead_index],
+        )
+
+
 def build_task_record(
     package_dir: Path,
     seed_root: Path,
@@ -342,7 +490,9 @@ def build_task_record(
     )
     record = {
         "manifest_schema_version": (
-            "1.7"
+            "1.8"
+            if brief.view_sampling_mode == "independent_samples"
+            else "1.7"
             if isinstance(metadata.get("scene_truth", {}).get("occlusion_scenario"), Mapping)
             else "1.6"
             if isinstance(metadata.get("scene_truth", {}).get("vegetation"), Mapping)
@@ -366,13 +516,15 @@ def build_task_record(
         "used_projection_fallback": render_summary["used_projection_fallback"],
         "building_use": planned.building_use,
         "view_band": planned.view_band,
+        "view_sampling_mode": brief.view_sampling_mode,
+        "view_distribution": dict(brief.view_distribution),
         "daylight_condition": planned.daylight_condition,
         "daylight_profile": brief.daylight_profile,
         "lighting_intensity_scale": planned.lighting_intensity_scale,
         "occlusion_band": planned.occlusion_band,
         "occlusion_ratio": metadata["building"]["occlusion_ratio"],
         "urban_context": brief.urban_context.to_dict(),
-        "camera_recipe": brief.camera_recipe.to_dict(),
+        "camera_recipe": brief.camera_recipe_for_view(planned.view_band).to_dict(),
         "occlusion_contract": {
             "profile": brief.occlusion_profile,
             "distribution": dict(brief.occlusion_distribution),
@@ -720,7 +872,7 @@ def validate_task_records(
             raise RuntimeGateError("package record lacks a task artifact digest")
         if task_artifact_sha256(package_dir, record) != expected_task_digest:
             raise RuntimeGateError("sample task artifacts changed after validation")
-    if not allow_partial_recipe:
+    if not allow_partial_recipe and brief.view_sampling_mode == "complete_recipe_family":
         expected_views = set(brief.view_family)
         for _recipe_id, (_split, views) in recipes.items():
             if views != expected_views:
@@ -735,7 +887,7 @@ def _validate_manifest_contract(record: Mapping[str, Any], brief: GenerationBrie
         if not brief.supports_legacy_brief_hash:
             raise RuntimeGateError("legacy package record cannot represent the confirmed urban context contract")
         return
-    if schema_version not in {"1.1", "1.2", "1.3", "1.4", "1.5", "1.6", "1.7"}:
+    if schema_version not in {"1.1", "1.2", "1.3", "1.4", "1.5", "1.6", "1.7", "1.8"}:
         raise RuntimeGateError("package record has an unsupported manifest_schema_version")
     if schema_version == "1.3" and brief.urban_context.block_id == "legacy_unset":
         raise RuntimeGateError("manifest_schema_version 1.3 requires an urban block brief")
@@ -896,6 +1048,19 @@ def _validate_manifest_contract(record: Mapping[str, Any], brief: GenerationBrie
             raise RuntimeGateError(
                 "combined sample total foreground occlusion exceeds the frozen 30% trainable limit"
             )
+    if schema_version == "1.8":
+        if brief.task is not TaskKind.VISIBLE_FLOOR_COUNT:
+            raise RuntimeGateError(
+                "manifest_schema_version 1.8 is reserved for extended visible-floor-count sampling"
+            )
+        if brief.view_sampling_mode != "independent_samples":
+            raise RuntimeGateError(
+                "manifest_schema_version 1.8 requires independent_samples view sampling"
+            )
+        if record.get("view_sampling_mode") != brief.view_sampling_mode:
+            raise RuntimeGateError("package record view_sampling_mode does not match the confirmed brief")
+        if record.get("view_distribution") != dict(brief.view_distribution):
+            raise RuntimeGateError("package record view_distribution does not match the confirmed brief")
     if schema_version == "1.2":
         if record.get("task") != TaskKind.FLOORLINE_HEATMAP.value:
             raise RuntimeGateError("manifest_schema_version 1.2 is reserved for floorline visibility gates")
@@ -903,7 +1068,8 @@ def _validate_manifest_contract(record: Mapping[str, Any], brief: GenerationBrie
             raise RuntimeGateError("package record task_visibility_gate does not match the confirmed brief")
     if record.get("urban_context") != brief.urban_context.to_dict():
         raise RuntimeGateError("package record urban_context does not match the confirmed brief")
-    if record.get("camera_recipe") != brief.camera_recipe.to_dict():
+    view_band = str(record.get("view_band"))
+    if record.get("camera_recipe") != brief.camera_recipe_for_view(view_band).to_dict():
         raise RuntimeGateError("package record camera_recipe does not match the confirmed brief")
     expected_occlusion = {
         "profile": brief.occlusion_profile,
@@ -1172,22 +1338,25 @@ def _canonical_json(value: Mapping[str, Any]) -> str:
 
 def write_contact_sheet(package_dir: Path, records: Sequence[Mapping[str, Any]]) -> Path:
     tiles: list[Image.Image] = []
-    for record in records[:16]:
+    for record in records:
         with Image.open(package_dir / str(record["rgb_path"])) as image:
             tile = image.convert("RGB").resize((192, 144))
-        canvas = Image.new("RGB", (192, 172), "white")
+        canvas = Image.new("RGB", (192, 184), "white")
         canvas.paste(tile, (0, 0))
         ImageDraw.Draw(canvas).text(
             (6, 149),
-            f"{record['sample_id']}  {record['split']}",
+            (
+                f"{record['sample_id']}  floors={record['visible_floor_count']}\n"
+                f"{record['view_band']}  {record['split']}"
+            ),
             fill="black",
         )
         tiles.append(canvas)
     columns = 4
     rows = max(1, (len(tiles) + columns - 1) // columns)
-    sheet = Image.new("RGB", (columns * 192, rows * 172), "#eeeeee")
+    sheet = Image.new("RGB", (columns * 192, rows * 184), "#eeeeee")
     for index, tile in enumerate(tiles):
-        sheet.paste(tile, ((index % columns) * 192, (index // columns) * 172))
+        sheet.paste(tile, ((index % columns) * 192, (index // columns) * 184))
     output = package_dir / "preview" / "contact_sheet.png"
     output.parent.mkdir(parents=True, exist_ok=True)
     sheet.save(output)
@@ -1201,6 +1370,10 @@ def write_qa_summary(package_dir: Path, records: Sequence[Mapping[str, Any]], br
         "splits": {split: sum(record["split"] == split for record in records) for split in ("train", "validation", "test")},
         "building_uses": {use: sum(record["building_use"] == use for record in records) for use in BUILDING_USES},
         "view_bands": sorted({str(record["view_band"]) for record in records}),
+        "view_distribution": {
+            view_band: sum(record["view_band"] == view_band for record in records)
+            for view_band in brief.view_family
+        },
         "daylight_conditions": sorted({str(record["daylight_condition"]) for record in records}),
         "occlusion_bands": sorted({str(record["occlusion_band"]) for record in records}),
         "target_domain": brief.target_domain,
@@ -1284,13 +1457,13 @@ def _validate_occlusion_band(band: str, value: Any) -> None:
         raise RuntimeGateError("sample lacks scene-truth foreground occlusion ratio")
     ratio = float(value)
     if not 0.0 <= ratio <= 0.30:
-        raise RuntimeGateError("foreground occlusion must remain within the 0–30% contract")
+        raise RuntimeGateError("foreground occlusion must remain within the 0?30% contract")
     if band == "clear" and ratio > 0.001:
         raise RuntimeGateError("clear sample contains foreground occlusion")
     if band == "light_0_15" and not 0.001 < ratio <= 0.15:
-        raise RuntimeGateError("light occlusion sample is outside its 0–15% contract")
+        raise RuntimeGateError("light occlusion sample is outside its 0?15% contract")
     if band == "moderate_15_30" and not 0.15 < ratio <= 0.30:
-        raise RuntimeGateError("moderate occlusion sample is outside its 15–30% contract")
+        raise RuntimeGateError("moderate occlusion sample is outside its 15?30% contract")
     if band not in OCCLUSION_BANDS:
         raise RuntimeGateError("sample has an unknown occlusion band")
 

@@ -5,7 +5,9 @@ import unittest
 from facade_synth.contracts import CameraRecipe, GenerationBrief, TaskKind
 from facade_synth.seed_v31.blender_scene import resolve_daylight_recipe, sample_scene_spec
 from facade_synth.seed_v31.render_outputs import build_projected_sample
+from facade_synth.seed_v31.render_outputs_v3 import build_projected_structure_sample
 from facade_synth.seed_v31.schema import ValidationError, validate_metadata
+from facade_synth.seed_v31.structure_scene import sample_structure_scene_spec
 
 
 class BR08CameraContractTests(unittest.TestCase):
@@ -67,6 +69,25 @@ class BR08CameraContractTests(unittest.TestCase):
         validate_metadata(sample.metadata)
         self.assertEqual("mobile_ground", sample.metadata["camera"]["source"])
         self.assertEqual("clear", sample.metadata["generation_params"]["daylight_condition"])
+
+    def test_high_oblique_overhead_retains_projected_floor_evidence(self) -> None:
+        spec = sample_structure_scene_spec(
+            sample_id="high_oblique_floor_count",
+            seed=1818,
+            width_px=1024,
+            height_px=768,
+            view_band="high_oblique_overhead",
+            camera_recipe=CameraRecipe(focal_length=42.0, distance=52.0),
+            building_use="residential",
+        )
+        sample = build_projected_structure_sample(spec, width=1024, height=768)
+
+        self.assertGreater(spec.label_scene_spec.camera_view.elevation_deg, 25.0)
+        self.assertGreater(sample.metadata["building"]["floor_count_visible"], 0)
+        self.assertEqual(
+            spec.floor_count,
+            len(sample.metadata["geometry"]["floor_visibility_fraction"]),
+        )
 
     def test_daylight_profiles_are_deterministic_and_controlled_range_is_closed(self) -> None:
         self.assertEqual(resolve_daylight_recipe("daylight_diverse", "warm_low_angle"), resolve_daylight_recipe("daylight_diverse", "warm_low_angle"))

@@ -30,6 +30,8 @@ STRUCTURE_VARIANTS: tuple[StructureVariant, ...] = (
     "commercial_curtain_wall",
     "podium_mixed_use",
 )
+MIN_ENTRANCE_WALL_BAY_M = 1.05
+ENTRANCE_TARGET_X_RATIO = -0.18
 
 
 @dataclass(frozen=True)
@@ -128,6 +130,7 @@ def sample_structure_scene_spec(
         rng,
         podium_floor_count=podium_floor_count,
     )
+    structured_windows = _reserve_ground_floor_entrance(base_spec, structured_windows)
     if not structured_windows:
         raise ValueError("structure scene must contain at least one window")
 
@@ -238,6 +241,70 @@ def _inset_window_corners(
         (float(x1 - dx), y, float(z1 - dz)),
         (float(x0 + dx), y, float(z1 - dz)),
     )
+
+
+def _reserve_ground_floor_entrance(
+    spec: FacadeSceneSpec,
+    windows: list[StructuredWindow3D],
+) -> list[StructuredWindow3D]:
+    """Remove one ground-floor window only when no valid entrance bay exists."""
+
+    ground_floor_id = spec.resolved_floors[0].floor_id
+    ground_floor_windows = [
+        window for window in windows if window.floor_index == ground_floor_id
+    ]
+    if _has_entrance_wall_bay(spec, ground_floor_windows):
+        return windows
+    if not ground_floor_windows:
+        raise ValueError("ground floor cannot reserve an entrance wall bay")
+
+    target_x = spec.width_m * ENTRANCE_TARGET_X_RATIO
+    reserved = min(
+        ground_floor_windows,
+        key=lambda window: (
+            abs(_window_opening_center_x(window) - target_x),
+            window.column_index,
+            window.instance_id,
+        ),
+    )
+    retained = [window for window in windows if window.instance_id != reserved.instance_id]
+    reindexed = [
+        replace(
+            window,
+            instance_id=instance_id,
+            glass_window=replace(window.glass_window, instance_id=instance_id),
+        )
+        for instance_id, window in enumerate(retained, start=1)
+    ]
+    remaining_ground_floor_windows = [
+        window for window in reindexed if window.floor_index == ground_floor_id
+    ]
+    if not _has_entrance_wall_bay(spec, remaining_ground_floor_windows):
+        raise ValueError("ground floor entrance reservation did not create a valid wall bay")
+    return reindexed
+
+
+def _has_entrance_wall_bay(
+    spec: FacadeSceneSpec,
+    ground_floor_windows: list[StructuredWindow3D],
+) -> bool:
+    cursor = -spec.width_m / 2.0
+    right_x = spec.width_m / 2.0
+    for x0, x1 in sorted(_window_opening_x_bounds(window) for window in ground_floor_windows):
+        if x0 - cursor >= MIN_ENTRANCE_WALL_BAY_M:
+            return True
+        cursor = max(cursor, x1)
+    return right_x - cursor >= MIN_ENTRANCE_WALL_BAY_M
+
+
+def _window_opening_x_bounds(window: StructuredWindow3D) -> tuple[float, float]:
+    xs = [point[0] for point in window.opening_corners_world]
+    return min(xs), max(xs)
+
+
+def _window_opening_center_x(window: StructuredWindow3D) -> float:
+    x0, x1 = _window_opening_x_bounds(window)
+    return (x0 + x1) / 2.0
 
 
 def _floor_regions(spec: FacadeSceneSpec) -> tuple[FloorRegion3D, ...]:

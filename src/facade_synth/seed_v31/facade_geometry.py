@@ -9,7 +9,12 @@ from typing import Literal, Sequence
 import numpy as np
 
 from facade_synth.seed_v31.blender_scene import Point3D
-from facade_synth.seed_v31.structure_scene import FacadeStructureSpec, StructuredWindow3D
+from facade_synth.seed_v31.structure_scene import (
+    ENTRANCE_TARGET_X_RATIO,
+    MIN_ENTRANCE_WALL_BAY_M,
+    FacadeStructureSpec,
+    StructuredWindow3D,
+)
 
 
 GeometryProfile = Literal["legacy_v3", "detailed_v1"]
@@ -617,13 +622,13 @@ def _entrance_opening(spec: FacadeStructureSpec) -> _OpeningRect:
         cursor = max(cursor, x1)
     if cursor < right_x:
         gaps.append((cursor, right_x))
-    usable = [gap for gap in gaps if gap[1] - gap[0] >= 1.05]
+    usable = [gap for gap in gaps if gap[1] - gap[0] >= MIN_ENTRANCE_WALL_BAY_M]
     if not usable:
         raise ValueError("ground floor has no wall bay wide enough for an entrance")
-    desired_x = -spec.label_scene_spec.width_m * 0.18
+    desired_x = spec.label_scene_spec.width_m * ENTRANCE_TARGET_X_RATIO
     gap = max(usable, key=lambda item: ((item[1] - item[0]), -abs((item[0] + item[1]) / 2.0 - desired_x)))
     gap_width = gap[1] - gap[0]
-    width = min(2.4, max(1.05, gap_width * 0.72))
+    width = min(2.4, max(MIN_ENTRANCE_WALL_BAY_M, gap_width * 0.72))
     center = min(max(desired_x, gap[0] + width / 2.0), gap[1] - width / 2.0)
     height = min(2.9, floor.floor_height * 0.72)
     return _OpeningRect(

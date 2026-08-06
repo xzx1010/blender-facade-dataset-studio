@@ -134,6 +134,12 @@ The first release includes frontal, light/medium-oblique, and strong-oblique
 facade views; all resulting samples remain in the recipe's one dataset split.
 _Avoid_: random camera, duplicate sample
 
+**High-oblique overhead view**:
+An elevated, downward-looking oblique camera regime that preserves visible
+facade and floor evidence. It is available only to a configured
+visible-floor-count task dataset and excludes nadir or roof-only aerial imagery.
+_Avoid_: top-down view, drone map, roof view
+
 **Daylight profile**:
 A user-confirmable distribution of daylight scene conditions. The first release
 offers `daylight_diverse` (clear, overcast, warm low-angle, and backlit) and
@@ -167,7 +173,7 @@ _Avoid_: hidden-pixel label
 **Occlusion profile**:
 The user-confirmed distribution of non-target foreground occlusion in a task
 dataset. The first release uses `light_controlled_occlusion`: clear, light
-(0–15%), and moderate (15–30%) target-facade occlusion bands.
+(0?15%), and moderate (15?30%) target-facade occlusion bands.
 _Avoid_: random clutter, unbounded occlusion
 
 **Task visibility threshold**:
@@ -197,7 +203,7 @@ _Avoid_: master manifest, dataset index
 **Render resolution**:
 The fixed, user-confirmed width, height, and aspect ratio of every RGB image and
 pixel-aligned label in one training package. The first-release default is
-1024×768 (4:3).
+1024?768 (4:3).
 _Avoid_: display resolution, independent mask resize
 
 **Floorline heatmap**:
